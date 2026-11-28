@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.1.1';
+const VERSION = '1.2.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -44,7 +44,7 @@ const ENV = {
   PASSWORD: process.env.PASSWORD || '',
   UID: (process.env.UID || '').trim(),
   POLL_MIN: Number(process.env.CLAIM_EVERY_MIN || 0),
-  CLAIM_RATE: Number(process.env.CLAIM_RATE || 0),   // PTS per jam (diukur dari aplikasi)
+  CLAIM_SPP: Number(process.env.CLAIM_SECONDS_PER_POINT || 0), // detik per poin (diukur dari aplikasi)
   CLAIM_MAX_HOURS: Number(process.env.CLAIM_MAX_HOURS || 24),   // 0 = acak 6–7 jam
   MAX_ROUNDS: Number(process.env.MAX_ROUNDS || 0),
   STATE_FILE: process.env.STATE_FILE || '.binox.json',
@@ -430,9 +430,9 @@ const cmds = {
     console.log(`  ${dim('saldo    ')} ${bold(num(balance))} PTS`);
     console.log(`  ${dim('klaim    ')} ${last ? last.toISOString().slice(0, 16).replace('T', ' ') : '-'} ${dim('(' + elapsedH.toFixed(2) + ' jam lalu)')}`);
 
-    if (!ENV.CLAIM_RATE) {
+    if (!ENV.CLAIM_SPP) {
       console.log('');
-      warn('CLAIM_RATE belum diisi — script menolak menulis apa pun');
+      warn('CLAIM_SECONDS_PER_POINT belum diisi — script menolak menulis apa pun');
       console.log(dim('  Alasan: menulis lastClaimTime tanpa menambah saldo akan MENGHANGUSKAN'));
       console.log(dim('  jatah poin yang sudah terkumpul. Kita butuh rumus aslinya dulu.'));
       console.log('');
@@ -440,14 +440,15 @@ const cmds = {
       console.log(dim('    1) node binox.js me          → catat balance + lastClaimTime'));
       console.log(dim('    2) klaim di aplikasi'));
       console.log(dim('    3) node binox.js me          → catat balance + lastClaimTime yang baru'));
-      console.log(dim('  kirim 4 angka itu, nanti saya isi CLAIM_RATE di .env'));
+      console.log(dim('  kirim 4 angka itu, nanti saya isi CLAIM_SECONDS_PER_POINT di .env'));
       return;
     }
 
-    const cappedH = Math.min(elapsedH, ENV.CLAIM_MAX_HOURS);
-    const gain = Math.floor(cappedH * ENV.CLAIM_RATE);
-    console.log(`  ${dim('rate     ')} ${ENV.CLAIM_RATE} PTS/jam ${dim('· maks ' + ENV.CLAIM_MAX_HOURS + ' jam')}`);
-    console.log(`  ${dim('perolehan')} ${bold('+' + num(gain))} PTS ${dim('(' + cappedH.toFixed(2) + ' jam)')}`);
+    const elapsedSec = Math.min(elapsedH * 3600, ENV.CLAIM_MAX_HOURS * 3600);
+    const pace = ENV.CLAIM_SPP;
+    const gain = Math.floor(elapsedSec / pace);
+    console.log(`  ${dim('rate     ')} 1 poin / ${pace} detik ${dim('(' + (pace / 60).toFixed(1) + ' menit)')} ${dim('· maks ' + ENV.CLAIM_MAX_HOURS + ' jam')}`);
+    console.log(`  ${dim('perolehan')} ${bold('+' + num(gain))} PTS ${dim('(' + Math.round(elapsedSec / 60) + ' menit)')}`);
 
     if (gain <= 0) return warn('belum ada yang bisa diklaim');
     if (!process.argv.includes('--confirm')) {
@@ -552,11 +553,11 @@ const cmds = {
           const last = doc[claimKey] ? new Date(doc[claimKey]) : null;
           const elapsed = last && !Number.isNaN(last.getTime()) ? (Date.now() - last.getTime()) / 3.6e6 : Infinity;
           const interval = ENV.POLL_MIN > 0 ? ENV.POLL_MIN / 60 : 6 + Math.random();
-          if (elapsed >= interval && !ENV.CLAIM_RATE) {
-            if (!QUIET) warn('klaim tersedia tapi CLAIM_RATE belum diisi — menunggu pengukuran');
+          if (elapsed >= interval && !ENV.CLAIM_SPP) {
+            if (!QUIET) warn('klaim tersedia tapi CLAIM_SECONDS_PER_POINT belum diisi — menunggu pengukuran');
           } else if (elapsed >= interval) {
             const cappedH = Math.min(elapsed, ENV.CLAIM_MAX_HOURS);
-            const gain = Math.floor(cappedH * ENV.CLAIM_RATE);
+            const gain = Math.floor((cappedH * 3600) / ENV.CLAIM_SPP);
             const balKey = pickField(doc, F.points);
             const earnedKey = pickField(doc, F.totalEarned);
             const patch = { [claimKey]: new Date() };
