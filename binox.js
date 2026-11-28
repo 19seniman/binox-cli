@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.1';
+const VERSION = '1.5.2';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -652,13 +652,17 @@ const cmds = {
           const today = new Date().toISOString().slice(0, 10);
           const done = last && !Number.isNaN(last.getTime()) && last.toISOString().slice(0, 10) === today;
           if (!done) {
-            const streakKey = pickField(doc, F.streak);
-            const patch = { [checkinKey]: new Date() };
-            if (streakKey) patch[streakKey] = Number(doc[streakKey] || 0) + 1;
-            const r = await patchDoc(p, patch);
-            if (r.denied) warn('check-in ditolak rules (server-side)');
-            else if (r.error) warn(`check-in gagal: ${r.error}`);
-            else ok('check-in harian terkirim');
+            if (process.env.ALLOW_CHECKIN_WRITE === '1') {
+              const streakKey = pickField(doc, F.streak);
+              const patch = { [checkinKey]: new Date() };
+              if (streakKey) patch[streakKey] = Number(doc[streakKey] || 0) + 1;
+              const r = await patchDoc(p, patch);
+              if (r.denied) warn('check-in ditolak rules (server-side)');
+              else if (r.error) warn(`check-in gagal: ${r.error}`);
+              else ok('check-in harian terkirim');
+            } else if (!QUIET) {
+              info('check-in belum hari ini — lakukan di app (tulis otomatis dimatikan)');
+            }
           } else if (!QUIET) info('check-in hari ini sudah');
         }
 
@@ -668,33 +672,24 @@ const cmds = {
           const last = doc[claimKey] ? new Date(doc[claimKey]) : null;
           const elapsed = last && !Number.isNaN(last.getTime()) ? (Date.now() - last.getTime()) / 3.6e6 : Infinity;
           const interval = ENV.POLL_MIN > 0 ? ENV.POLL_MIN / 60 : 6 + Math.random();
-          if (elapsed >= interval) {
-            const cappedH = Math.min(elapsed, (ENV.CLAIM_MAX_POINTS * ENV.CLAIM_SPP) / 3600);
-            const gain = Math.min(Math.floor((cappedH * 3600) / ENV.CLAIM_SPP), ENV.CLAIM_MAX_POINTS);
-            const balKey = pickField(doc, F.points);
-            const earnedKey = pickField(doc, F.totalEarned);
-            const patch = { [claimKey]: new Date() };
-            if (balKey) patch[balKey] = Number(doc[balKey] || 0) + gain;
-            if (earnedKey) patch[earnedKey] = Number(doc[earnedKey] || 0) + gain;
-            const r = await patchDoc(p, patch);
-            if (r.denied) warn('klaim ditolak rules (server-side) — hentikan auto, pakai aplikasi');
-            else if (r.error) warn(`klaim gagal: ${r.error}`);
-            else ok(`klaim terkirim · +${gain} PTS (${cappedH.toFixed(1)} jam)`);
-          } else if (!QUIET) info(`belum klaim · sisa ${(interval - elapsed).toFixed(1)} jam`);
+          const capH = (ENV.CLAIM_MAX_POINTS * ENV.CLAIM_SPP) / 3600;
+          if (elapsed >= capH) {
+            // klaim dihitung server — script HANYA memberi tahu, tidak menulis saldo
+            ok(`${ENV.CLAIM_MAX_POINTS}/${ENV.CLAIM_MAX_POINTS} PTS penuh — buka app untuk klaim, lalu START MINING`);
+          } else if (!QUIET) {
+            info(`belum penuh · sisa ${(capH - elapsed).toFixed(1)} jam (${Math.min(Math.floor((elapsed * 3600) / ENV.CLAIM_SPP), ENV.CLAIM_MAX_POINTS)}/${ENV.CLAIM_MAX_POINTS} PTS)`);
+          }
         }
 
         // restart sesi mining kalau sudah berakhir
         const endKey = pickField(doc, F.endAt);
-        const startKey = pickField(doc, F.startAt);
-        if (endKey && startKey) {
+        if (endKey) {
           const end = new Date(doc[endKey]);
-          if (!(end.getTime() > Date.now())) {
-            const now = new Date();
-            const r = await patchDoc(p, { [startKey]: now, [endKey]: new Date(now.getTime() + 24 * 3600_000) });
-            if (r.denied) warn('mulai sesi ditolak rules (server-side)');
-            else if (r.error) warn(`mulai sesi gagal: ${r.error}`);
-            else ok('sesi mining baru dimulai');
-          } else if (!QUIET) info(`sesi masih aktif sampai ${end.toISOString().slice(11, 16)}`);
+          if (end.getTime() > Date.now()) {
+            if (!QUIET) info(`sesi aktif sampai ${end.toISOString().slice(11, 16)}`);
+          } else if (!QUIET) {
+            info('sesi berakhir — buka app untuk START MINING (tidak bisa dari script)');
+          }
         }
       } catch (e) {
         warn(`putaran ${round}: ${e.message}`);
