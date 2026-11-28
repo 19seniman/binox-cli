@@ -57,6 +57,30 @@ Semua penulisan memakai `updateMask` dan **hanya field yang sudah ada** di dokum
 (nama field dideteksi otomatis: `points|pts|balance`, `miningEndsAt|endAt|...`,
 `lastCheckIn|checkInAt`, `streak|streakCount`).
 
+## Klaim otomatis — butuh satu pengukuran
+
+Firestore rules mengizinkan klien menulis ke `users/{uid}` (dibuktikan `writecheck`), tapi
+**script menolak menulis `lastClaimTime` tanpa rumus**. Menulis timestamp saja akan menghanguskan
+jatah poin yang sudah terkumpul.
+
+Ukur sekali:
+
+```bash
+node binox.js me          # catat balance + lastClaimTime
+# klaim di aplikasi
+node binox.js me          # catat balance + lastClaimTime baru
+```
+
+Isi `CLAIM_RATE` = selisih saldo ÷ selisih jam, lalu:
+
+```bash
+node binox.js claim --confirm
+node binox.js auto
+```
+
+`claim` menghitung `elapsed × CLAIM_RATE`, dibatasi `CLAIM_MAX_HOURS`, lalu menulis
+`lastClaimTime`, `balance`, dan `totalEarned` dalam satu PATCH.
+
 ## Batasan
 
 - Kalau Firestore rules menolak tulis (mining/check-in dihitung Cloud Function), script

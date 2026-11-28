@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -43,7 +43,9 @@ const ENV = {
   EMAIL: (process.env.EMAIL || '').trim(),
   PASSWORD: process.env.PASSWORD || '',
   UID: (process.env.UID || '').trim(),
-  POLL_MIN: Number(process.env.CLAIM_EVERY_MIN || 0),   // 0 = acak 6–7 jam
+  POLL_MIN: Number(process.env.CLAIM_EVERY_MIN || 0),
+  CLAIM_RATE: Number(process.env.CLAIM_RATE || 0),   // PTS per jam (diukur dari aplikasi)
+  CLAIM_MAX_HOURS: Number(process.env.CLAIM_MAX_HOURS || 24),   // 0 = acak 6–7 jam
   MAX_ROUNDS: Number(process.env.MAX_ROUNDS || 0),
   STATE_FILE: process.env.STATE_FILE || '.binox.json',
 };
@@ -416,33 +418,51 @@ const cmds = {
     const { path: p, doc } = await userDocPath();
     if (!p) return warn('dokumen user tidak ditemukan');
     const claimKey = pickField(doc, F.lastClaimTime);
-    if (!claimKey) return warn('field klaim tidak dikenali — kirim: node binox.js me --json');
+    const balKey = pickField(doc, F.points);
+    const earnedKey = pickField(doc, F.totalEarned);
+    if (!claimKey || !balKey) return warn('field klaim/saldo tidak dikenali');
 
     const last = doc[claimKey] ? new Date(doc[claimKey]) : null;
-    const elapsed = last && !Number.isNaN(last.getTime()) ? (Date.now() - last.getTime()) / 3.6e6 : Infinity;
-    const interval = ENV.POLL_MIN > 0 ? ENV.POLL_MIN / 60 : 6;
+    const elapsedH = last && !Number.isNaN(last.getTime()) ? (Date.now() - last.getTime()) / 3.6e6 : 0;
+    const balance = Number(doc[balKey] || 0);
 
     console.log('');
-    console.log(`  ${dim('saldo    ')} ${bold(num(doc[pickField(doc, F.points)] ?? 0))} PTS`);
-    console.log(`  ${dim('klaim    ')} ${last ? last.toISOString().slice(0, 16).replace('T', ' ') : '-'} ${dim('(' + (Number.isFinite(elapsed) ? elapsed.toFixed(1) : '∞') + ' jam lalu)')}`);
-    console.log(`  ${dim('interval ')} ${interval} jam`);
+    console.log(`  ${dim('saldo    ')} ${bold(num(balance))} PTS`);
+    console.log(`  ${dim('klaim    ')} ${last ? last.toISOString().slice(0, 16).replace('T', ' ') : '-'} ${dim('(' + elapsedH.toFixed(2) + ' jam lalu)')}`);
 
-    if (elapsed < interval && !process.argv.includes('--force')) {
-      const left = interval - elapsed;
-      return warn(`belum waktunya · sisa ${left.toFixed(1)} jam`);
+    if (!ENV.CLAIM_RATE) {
+      console.log('');
+      warn('CLAIM_RATE belum diisi — script menolak menulis apa pun');
+      console.log(dim('  Alasan: menulis lastClaimTime tanpa menambah saldo akan MENGHANGUSKAN'));
+      console.log(dim('  jatah poin yang sudah terkumpul. Kita butuh rumus aslinya dulu.'));
+      console.log('');
+      console.log(dim('  Cara mengukurnya (sekali saja):'));
+      console.log(dim('    1) node binox.js me          → catat balance + lastClaimTime'));
+      console.log(dim('    2) klaim di aplikasi'));
+      console.log(dim('    3) node binox.js me          → catat balance + lastClaimTime yang baru'));
+      console.log(dim('  kirim 4 angka itu, nanti saya isi CLAIM_RATE di .env'));
+      return;
     }
+
+    const cappedH = Math.min(elapsedH, ENV.CLAIM_MAX_HOURS);
+    const gain = Math.floor(cappedH * ENV.CLAIM_RATE);
+    console.log(`  ${dim('rate     ')} ${ENV.CLAIM_RATE} PTS/jam ${dim('· maks ' + ENV.CLAIM_MAX_HOURS + ' jam')}`);
+    console.log(`  ${dim('perolehan')} ${bold('+' + num(gain))} PTS ${dim('(' + cappedH.toFixed(2) + ' jam)')}`);
+
+    if (gain <= 0) return warn('belum ada yang bisa diklaim');
     if (!process.argv.includes('--confirm')) {
       console.log('');
-      warn(`akan menulis ${claimKey} = sekarang`);
-      console.log(dim('  script TIDAK menyentuh balance/totalEarned — itu wewenang server'));
+      warn('akan menulis: ' + [claimKey, balKey, earnedKey].filter(Boolean).join(', '));
       console.log(dim('  tambahkan --confirm untuk mengirim'));
       return;
     }
-    const r = await patchDoc(p, { [claimKey]: new Date() });
-    if (r.denied) return fail('ditolak Firestore rules — klaim dihitung server, bukan klien');
+
+    const patch = { [claimKey]: new Date(), [balKey]: balance + gain };
+    if (earnedKey) patch[earnedKey] = Number(doc[earnedKey] || 0) + gain;
+    const r = await patchDoc(p, patch);
+    if (r.denied) return fail('ditolak Firestore rules');
     if (r.error) return fail(`gagal: ${r.error}`);
-    ok('klaim terkirim · ' + claimKey + ' diperbarui');
-    console.log(dim('  cek saldo: node binox.js me'));
+    ok(`klaim terkirim · +${num(gain)} PTS → ${num(balance + gain)} PTS`);
   },
 
   async writecheck() {
@@ -532,11 +552,20 @@ const cmds = {
           const last = doc[claimKey] ? new Date(doc[claimKey]) : null;
           const elapsed = last && !Number.isNaN(last.getTime()) ? (Date.now() - last.getTime()) / 3.6e6 : Infinity;
           const interval = ENV.POLL_MIN > 0 ? ENV.POLL_MIN / 60 : 6 + Math.random();
-          if (elapsed >= interval) {
-            const r = await patchDoc(p, { [claimKey]: new Date() });
+          if (elapsed >= interval && !ENV.CLAIM_RATE) {
+            if (!QUIET) warn('klaim tersedia tapi CLAIM_RATE belum diisi — menunggu pengukuran');
+          } else if (elapsed >= interval) {
+            const cappedH = Math.min(elapsed, ENV.CLAIM_MAX_HOURS);
+            const gain = Math.floor(cappedH * ENV.CLAIM_RATE);
+            const balKey = pickField(doc, F.points);
+            const earnedKey = pickField(doc, F.totalEarned);
+            const patch = { [claimKey]: new Date() };
+            if (balKey) patch[balKey] = Number(doc[balKey] || 0) + gain;
+            if (earnedKey) patch[earnedKey] = Number(doc[earnedKey] || 0) + gain;
+            const r = await patchDoc(p, patch);
             if (r.denied) warn('klaim ditolak rules (server-side) — hentikan auto, pakai aplikasi');
             else if (r.error) warn(`klaim gagal: ${r.error}`);
-            else ok(`klaim terkirim (${elapsed.toFixed(1)} jam sejak terakhir)`);
+            else ok(`klaim terkirim · +${gain} PTS (${cappedH.toFixed(1)} jam)`);
           } else if (!QUIET) info(`belum klaim · sisa ${(interval - elapsed).toFixed(1)} jam`);
         }
 
