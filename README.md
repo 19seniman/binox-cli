@@ -46,7 +46,18 @@ Email + password diminta interaktif (atau dari `.env`). Token disimpan di `.bino
 | `auto` | loop: check-in + restart sesi + klaim tiap 6–7 jam |
 | `debug` | tes Firebase, token, akses dokumen |
 
-## Cara kerja `auto`
+## Cara kerja `auto` (server-driven)
+
+```
+coba claimMining
+ ├─ 200            → startMining → tidur 6 jam
+ ├─ "… 20340s remaining" → tidur 20340s + 45s → ulang
+ └─ "no active session"  → startMining → tidur 6 jam
+```
+
+Jadwalnya datang dari server, bukan tebakan. Tidak ada penulisan `balance` sama sekali.
+
+## Cara kerja `auto` (lama)
 
 1. Baca dokumen user, tampilkan poin / sesi / check-in
 2. Kalau check-in hari ini belum → tulis `lastCheckIn` (+ `streak`)

@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '2.0.3';
+const VERSION = '2.1.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -200,6 +200,12 @@ async function patchDoc(pathStr, obj, { merge = true } = {}) {
  * Endpoint: https://<region>-<project>.cloudfunctions.net/<nama>
  * Body: { data: ... } · Auth: Bearer <idToken>
  */
+/** ambil sisa detik dari pesan server: "… not complete yet. 20340s remaining." */
+function remainingSeconds(msg) {
+  const m = String(msg || '').match(/(\d+)\s*s(?:ec(?:onds?)?)?\s*remaining/i);
+  return m ? Number(m[1]) : null;
+}
+
 /** nama fungsi yang sudah diverifikasi ada (preflight OPTIONS → 204) */
 const FN = { start: 'startMining', claim: 'claimMining' };
 
@@ -504,9 +510,15 @@ const cmds = {
       return;
     }
     const msg = r.json?.error?.message || r.json?.error?.status || r.text.slice(0, 140);
+    const left = remainingSeconds(msg);
+    if (left !== null) {
+      const h = Math.floor(left / 3600), m2 = Math.round((left % 3600) / 60);
+      warn(`sesi belum penuh · sisa ${h}j ${m2}m (server: ${msg.trim()})`);
+      console.log(dim('  klaim tersedia otomatis lewat: node binox.js auto'));
+      return;
+    }
     if (/no (active )?session|not (finished|complete)|nothing to claim|already claimed/i.test(String(msg))) {
       warn(`belum bisa klaim · ${msg}`);
-      console.log(dim('  sesi harus berjalan penuh 6 jam (36 poin) sebelum klaim'));
       return;
     }
     fail(`${FN.claim} gagal (${r.status}) · ${msg}`);
@@ -651,84 +663,63 @@ const cmds = {
   },
 
   async auto() {
-    const everyMin = ENV.POLL_MIN > 0 ? ENV.POLL_MIN : 360 + Math.floor(Math.random() * 60); // 6–7 jam
-    console.log(dim(`mode auto · klaim tiap ${Math.round(everyMin / 60 * 10) / 10} jam · check-in harian`));
+    console.log(dim('mode auto · jadwal mengikuti server (klaim → start → tunggu sisa sesi)'));
     let round = 0;
     for (;;) {
       round += 1;
       try {
         const { path: p, doc } = await userDocPath();
-        if (!p) { warn('dokumen user tidak ditemukan'); break; }
-        renderState(p, doc);
-
-        // check-in harian
-        const checkinKey = pickField(doc, F.lastCheckIn);
-        if (checkinKey) {
-          const last = doc[checkinKey] ? new Date(doc[checkinKey]) : null;
-          const today = new Date().toISOString().slice(0, 10);
-          const done = last && !Number.isNaN(last.getTime()) && last.toISOString().slice(0, 10) === today;
-          if (!done) {
-            if (process.env.ALLOW_CHECKIN_WRITE === '1') {
-              const streakKey = pickField(doc, F.streak);
-              const patch = { [checkinKey]: new Date() };
-              if (streakKey) patch[streakKey] = Number(doc[streakKey] || 0) + 1;
-              const r = await patchDoc(p, patch);
-              if (r.denied) warn('check-in ditolak rules (server-side)');
-              else if (r.error) warn(`check-in gagal: ${r.error}`);
-              else ok('check-in harian terkirim');
-            } else if (!QUIET) {
-              info('check-in belum hari ini — lakukan di app (tulis otomatis dimatikan)');
-            }
-          } else if (!QUIET) info('check-in hari ini sudah');
+        if (p) {
+          const balKey = pickField(doc, F.points);
+          const claimKey = pickField(doc, F.lastClaimTime);
+          console.log('');
+          console.log(`  ${dim('saldo ')} ${bold(num(doc[balKey] ?? 0))} PTS ${claimKey ? dim('· klaim terakhir ' + new Date(doc[claimKey]).toISOString().slice(0, 16).replace('T', ' ')) : ''}`);
         }
 
-        // klaim berbasis lastClaimTime
-        const claimKey = pickField(doc, F.lastClaimTime);
-        if (claimKey) {
-          const last = doc[claimKey] ? new Date(doc[claimKey]) : null;
-          const elapsed = last && !Number.isNaN(last.getTime()) ? (Date.now() - last.getTime()) / 3.6e6 : Infinity;
-          const interval = ENV.POLL_MIN > 0 ? ENV.POLL_MIN / 60 : 6 + Math.random();
-          const capH = (ENV.CLAIM_MAX_POINTS * ENV.CLAIM_SPP) / 3600;
-          if (elapsed >= capH) {
-            const rc = await callFn(FN.claim, {});
-            if (rc.status === 200) {
-              ok(`klaim OK · ${JSON.stringify(rc.json?.result ?? rc.json).slice(0, 100)}`);
-              const rs = await callFn(FN.start, {});
-              if (rs.status === 200) ok('sesi baru dimulai (6 jam)');
-              else if (rs.status === 409) info('sesi sudah aktif');
-              else warn(`start gagal (${rs.status}) · ${JSON.stringify(rs.json?.error || rs.text).slice(0, 100)}`);
-            } else {
-              const m = String(rc.json?.error?.message || rc.text || '');
-              if (/not (finished|complete)|nothing to claim|no active session/i.test(m)) {
-                info(`server: ${m.slice(0, 80)} — cek lagi 30 menit`);
-                await sleep(30 * 60_000);
-                continue;
-              }
-              warn(`klaim gagal (${rc.status}) · ${m.slice(0, 120)}`);
-            }
-          } else if (!QUIET) {
-            info(`belum penuh · sisa ${(capH - elapsed).toFixed(1)} jam (${Math.min(Math.floor((elapsed * 3600) / ENV.CLAIM_SPP), ENV.CLAIM_MAX_POINTS)}/${ENV.CLAIM_MAX_POINTS} PTS)`);
+        // 1) coba klaim
+        const rc = await callFn(FN.claim, {});
+        let waitSec = null;
+
+        if (rc.status === 200) {
+          const res = rc.json?.result ?? rc.json;
+          ok(`klaim OK · ${JSON.stringify(res).slice(0, 120)}`);
+
+          // 2) langsung mulai sesi berikutnya
+          const rs = await callFn(FN.start, {});
+          if (rs.status === 200) ok('sesi baru dimulai');
+          else if (rs.status === 409) info('sesi sudah aktif');
+          else warn(`start gagal (${rs.status})`);
+
+          waitSec = 6 * 3600 + 60;
+        } else {
+          const msg = String(rc.json?.error?.message || rc.text || '');
+          const left = remainingSeconds(msg);
+
+          if (left !== null) {
+            const h = Math.floor(left / 3600), m2 = Math.round((left % 3600) / 60);
+            info(`sesi berjalan · sisa ${h}j ${m2}m → klaim otomatis saat penuh`);
+            waitSec = left + 45;
+          } else if (/no (active )?session|no session/i.test(msg)) {
+            info('tidak ada sesi aktif — memulai sesi baru');
+            const rs = await callFn(FN.start, {});
+            if (rs.status === 200) ok('sesi dimulai');
+            else warn(`start gagal (${rs.status}) · ${JSON.stringify(rs.json?.error || rs.text).slice(0, 100)}`);
+            waitSec = 6 * 3600 + 60;
+          } else {
+            warn(`klaim gagal (${rc.status}) · ${msg.slice(0, 120)}`);
+            waitSec = 15 * 60;
           }
         }
 
-        // restart sesi mining kalau sudah berakhir
-        const endKey = pickField(doc, F.endAt);
-        if (endKey) {
-          const end = new Date(doc[endKey]);
-          if (end.getTime() > Date.now()) {
-            if (!QUIET) info(`sesi aktif sampai ${end.toISOString().slice(11, 16)}`);
-          } else if (!QUIET) {
-            info('sesi berakhir — buka app untuk START MINING (tidak bisa dari script)');
-          }
-        }
+        if (ENV.MAX_ROUNDS && round >= ENV.MAX_ROUNDS) break;
+        const w = Math.min(waitSec, 6 * 3600 + 120);
+        console.log(dim(`tidur ${Math.floor(w / 3600)}j ${Math.round((w % 3600) / 60)}m…`));
+        await sleep(w * 1000);
       } catch (e) {
         warn(`putaran ${round}: ${e.message}`);
-        if (/401|login/i.test(e.message)) break;
+        if (/belum login|401|refresh/i.test(e.message)) break;
+        await sleep(5 * 60_000);
       }
-      if (ENV.MAX_ROUNDS && round >= ENV.MAX_ROUNDS) break;
-      const wait = everyMin * 60_000;
-      if (!QUIET) console.log(dim(`menunggu ${Math.round(wait / 60000)} menit…`));
-      await sleep(wait);
     }
   },
 
