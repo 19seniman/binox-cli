@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -44,7 +44,9 @@ const ENV = {
   PASSWORD: process.env.PASSWORD || '',
   UID: (process.env.UID || '').trim(),
   POLL_MIN: Number(process.env.CLAIM_EVERY_MIN || 0),
-  CLAIM_SPP: Number(process.env.CLAIM_SECONDS_PER_POINT || 0), // detik per poin (diukur dari aplikasi)
+  CLAIM_SPP: Number(process.env.CLAIM_SECONDS_PER_POINT || 600),  // 1 poin / 10 menit (dari app)
+  CLAIM_MAX_POINTS: Number(process.env.CLAIM_MAX_POINTS || 36),    // sesi 6 jam = 36 poin
+  SESSION_HOURS: Number(process.env.SESSION_HOURS || 6),
   CLAIM_MAX_HOURS: Number(process.env.CLAIM_MAX_HOURS || 24),   // 0 = acak 6–7 jam
   MAX_ROUNDS: Number(process.env.MAX_ROUNDS || 0),
   STATE_FILE: process.env.STATE_FILE || '.binox.json',
@@ -253,6 +255,10 @@ function renderState(pathStr, doc) {
     const ok2 = last && !Number.isNaN(last.getTime());
     const elapsed = ok2 ? (Date.now() - last.getTime()) / 3.6e6 : null;
     const due = elapsed !== null && elapsed >= 6;
+    if (elapsed !== null) {
+      const accrued = Math.min(Math.floor((elapsed * 3600) / 600), 36);
+      console.log(`  ${dim('sesi     ')} ${accrued}/36 PTS ${dim('(' + elapsed.toFixed(1) + ' jam' + (elapsed >= 6 ? ', penuh — siap klaim' : ')') )}`);
+    }
     console.log(`  ${dim('klaim    ')} ${ok2 ? last.toISOString().slice(0, 16).replace('T', ' ') : '-'} ${elapsed !== null ? dim(`(${elapsed.toFixed(1)} jam lalu)`) : ''} ${due ? green('· bisa diklaim') : dim('· belum 6 jam')}`);
   }
   if (earnedKey) console.log(`  ${dim('total    ')} ${bold(num(doc[earnedKey]))} PTS ${dim('(seumur akun)')}`);
@@ -430,25 +436,12 @@ const cmds = {
     console.log(`  ${dim('saldo    ')} ${bold(num(balance))} PTS`);
     console.log(`  ${dim('klaim    ')} ${last ? last.toISOString().slice(0, 16).replace('T', ' ') : '-'} ${dim('(' + elapsedH.toFixed(2) + ' jam lalu)')}`);
 
-    if (!ENV.CLAIM_SPP) {
-      console.log('');
-      warn('CLAIM_SECONDS_PER_POINT belum diisi — script menolak menulis apa pun');
-      console.log(dim('  Alasan: menulis lastClaimTime tanpa menambah saldo akan MENGHANGUSKAN'));
-      console.log(dim('  jatah poin yang sudah terkumpul. Kita butuh rumus aslinya dulu.'));
-      console.log('');
-      console.log(dim('  Cara mengukurnya (sekali saja):'));
-      console.log(dim('    1) node binox.js me          → catat balance + lastClaimTime'));
-      console.log(dim('    2) klaim di aplikasi'));
-      console.log(dim('    3) node binox.js me          → catat balance + lastClaimTime yang baru'));
-      console.log(dim('  kirim 4 angka itu, nanti saya isi CLAIM_SECONDS_PER_POINT di .env'));
-      return;
-    }
-
-    const elapsedSec = Math.min(elapsedH * 3600, ENV.CLAIM_MAX_HOURS * 3600);
-    const pace = ENV.CLAIM_SPP;
-    const gain = Math.floor(elapsedSec / pace);
-    console.log(`  ${dim('rate     ')} 1 poin / ${pace} detik ${dim('(' + (pace / 60).toFixed(1) + ' menit)')} ${dim('· maks ' + ENV.CLAIM_MAX_HOURS + ' jam')}`);
-    console.log(`  ${dim('perolehan')} ${bold('+' + num(gain))} PTS ${dim('(' + Math.round(elapsedSec / 60) + ' menit)')}`);
+    const elapsedSec = elapsedH * 3600;
+    const raw = Math.floor(elapsedSec / ENV.CLAIM_SPP);
+    const gain = Math.min(raw, ENV.CLAIM_MAX_POINTS);
+    const capH = (ENV.CLAIM_MAX_POINTS * ENV.CLAIM_SPP) / 3600;
+    console.log(`  ${dim('rate     ')} 1 poin / ${ENV.CLAIM_SPP / 60} menit ${dim('· sesi ' + capH.toFixed(0) + ' jam · maks ' + ENV.CLAIM_MAX_POINTS + ' pts')}`);
+    console.log(`  ${dim('perolehan')} ${bold('+' + num(gain))} PTS ${dim('(' + Math.round(elapsedSec / 60) + ' menit' + (raw > gain ? ', kena cap' : '') + ')')}`);
 
     if (gain <= 0) return warn('belum ada yang bisa diklaim');
     if (!process.argv.includes('--confirm')) {
@@ -485,6 +478,38 @@ const cmds = {
       ok('rules MENGIZINKAN tulis ke dokumen ini');
       console.log(dim('  hati-hati: jangan pernah menulis balance/totalEarned — itu memalsukan poin'));
     }
+  },
+
+  async snapshot() {
+    const { path: p, doc } = await userDocPath();
+    if (!p) return warn('dokumen user tidak ditemukan');
+    const snapPath = path.join(BASE_DIR, '.binox-snap.json');
+    const diff = process.argv.includes('--diff');
+
+    if (!diff) {
+      fs.writeFileSync(snapPath, JSON.stringify(doc, null, 2), { mode: 0o600 });
+      return ok(`snapshot disimpan (${Object.keys(doc).length} field)`);
+    }
+
+    let old = {};
+    try { old = JSON.parse(fs.readFileSync(snapPath, 'utf8')); } catch {
+      return warn('belum ada snapshot — jalankan: node binox.js snapshot');
+    }
+    const added = Object.keys(doc).filter((k) => !(k in old));
+    const removed = Object.keys(old).filter((k) => !(k in doc));
+    const changed = Object.keys(doc).filter((k) => k in old && JSON.stringify(doc[k]) !== JSON.stringify(old[k]));
+
+    console.log('');
+    if (added.length) {
+      ok(`${added.length} field BARU:`);
+      for (const k of added) console.log(`   + ${k} = ${JSON.stringify(doc[k]).slice(0, 60)}`);
+    }
+    if (removed.length) console.log(yellow(`  - ${removed.length} field hilang: ${removed.join(', ')}`));
+    if (changed.length) {
+      info(`${changed.length} field berubah:`);
+      for (const k of changed) console.log(`   ~ ${k}: ${JSON.stringify(old[k]).slice(0, 30)} → ${JSON.stringify(doc[k]).slice(0, 30)}`);
+    }
+    if (!added.length && !removed.length && !changed.length) info('tidak ada perubahan');
   },
 
   async tasks() {
@@ -553,11 +578,9 @@ const cmds = {
           const last = doc[claimKey] ? new Date(doc[claimKey]) : null;
           const elapsed = last && !Number.isNaN(last.getTime()) ? (Date.now() - last.getTime()) / 3.6e6 : Infinity;
           const interval = ENV.POLL_MIN > 0 ? ENV.POLL_MIN / 60 : 6 + Math.random();
-          if (elapsed >= interval && !ENV.CLAIM_SPP) {
-            if (!QUIET) warn('klaim tersedia tapi CLAIM_SECONDS_PER_POINT belum diisi — menunggu pengukuran');
-          } else if (elapsed >= interval) {
-            const cappedH = Math.min(elapsed, ENV.CLAIM_MAX_HOURS);
-            const gain = Math.floor((cappedH * 3600) / ENV.CLAIM_SPP);
+          if (elapsed >= interval) {
+            const cappedH = Math.min(elapsed, (ENV.CLAIM_MAX_POINTS * ENV.CLAIM_SPP) / 3600);
+            const gain = Math.min(Math.floor((cappedH * 3600) / ENV.CLAIM_SPP), ENV.CLAIM_MAX_POINTS);
             const balKey = pickField(doc, F.points);
             const earnedKey = pickField(doc, F.totalEarned);
             const patch = { [claimKey]: new Date() };
@@ -647,6 +670,7 @@ async function main() {
       ['claim [--confirm]', 'klaim berbasis lastClaimTime (6–7 jam)'],
       ['writecheck', 'uji apakah rules mengizinkan tulis (nilai sama)'],
       ['checkin [--confirm]', 'check-in harian + streak'],
+      ['snapshot [--diff]', 'rekam dokumen, lalu bandingkan untuk melihat field baru'],
       ['tasks', 'daftar task dari Firestore'],
       ['game [--probe]', 'status mini-game'],
       ['auto', 'loop: check-in + restart sesi + klaim tiap 6–7 jam'],
