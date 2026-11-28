@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '3.2.0';
+const VERSION = '3.3.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -681,6 +681,32 @@ const cmds = {
     }
   },
 
+  async scan() {
+    const token = await ensureToken();
+    const names = [
+      'tasks', 'taskTypes', 'task_types', 'socialTasks', 'social_tasks',
+      'checkins', 'checkIns', 'check_ins', 'streaks', 'dailyCheckins',
+      'games', 'gameSessions', 'game_sessions', 'lives', 'spins',
+      'rewards', 'claims', 'payouts', 'transactions', 'points',
+      'config', 'settings', 'announcements', 'news', 'users', 'leaderboard',
+    ];
+    console.log('');
+    info('memindai koleksi Firestore (read-only)');
+    for (const n of names) {
+      const r = await http(`${FS_ROOT}/${n}?pageSize=2`, { headers: { authorization: `Bearer ${token}` } });
+      const docs = r.json?.documents || [];
+      const status = r.status === 200
+        ? green(`ADA${docs.length ? ' (' + docs.length + ' dok)' : ' (kosong)'}`)
+        : r.status === 403 ? dim('ditolak') : dim(String(r.status));
+      console.log(`  ${status.padEnd(20)} ${n}`);
+      if (r.status === 200 && docs.length) {
+        const fields = Object.keys(docs[0].fields || {}).slice(0, 8).join(', ');
+        console.log(dim(`       field: ${fields}`));
+      }
+      await humanPause(0.4);
+    }
+  },
+
   async tasks() {
     const token = await ensureToken();
     const r = await http(`${FS_ROOT}/tasks?pageSize=30`, { headers: { authorization: `Bearer ${token}` } });
@@ -831,6 +857,7 @@ async function main() {
       ['writecheck', 'uji apakah rules mengizinkan tulis (nilai sama)'],
       ['checkin [--confirm]', 'check-in harian + streak'],
       ['snapshot [--diff]', 'rekam dokumen, lalu bandingkan untuk melihat field baru'],
+      ['scan', 'pindai koleksi Firestore yang bisa dibaca'],
       ['checkin [--mark]', 'info & pengingat check-in harian (+10 PTS, via app)'],
       ['tasks', 'daftar task dari Firestore'],
       ['fn <nama> [--data]', 'panggil callable Cloud Function'],
