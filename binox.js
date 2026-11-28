@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '2.0.0';
+const VERSION = '2.0.1';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -382,46 +382,47 @@ const cmds = {
 
   async mine() {
     const action = posArgs()[1] || 'status';
-    const { path: p, doc } = await userDocPath();
-    if (!p) return warn('dokumen user tidak ditemukan');
-    const endKey = pickField(doc, F.endAt);
-    const startKey = pickField(doc, F.startAt);
-    if (!endKey || !startKey) {
-      console.log('');
-      warn('sesi mining dikelola server — tidak ada field sesi di dokumenmu');
-      console.log(dim('  Perintah ini tetap ada, tapi tidak bisa mengeksekusi.'));
-      console.log(dim('  Bukti: menekan START MINING di app tidak mengubah satu field pun (snapshot --diff).'));
-      console.log('');
-      console.log(dim('  Yang bisa dilakukan:'));
-      console.log(dim('    node binox.js watch   → hitung mundur + pengingat saat sesi penuh'));
-      console.log(dim('    node binox.js claim   → cek apakah sudah waktunya klaim'));
-      return;
-    }
 
+    // mulai sesi: tidak perlu field apa pun — server yang mengurus
     if (action === 'start') {
       if (!process.argv.includes('--confirm')) {
         console.log('');
         info(`akan memanggil Cloud Function ${FN.start}`);
-        console.log(dim('  server yang memulai sesi 6 jam — script tidak menulis apa pun ke Firestore'));
+        console.log(dim('  server memulai sesi 6 jam · script tidak menulis apa pun ke Firestore'));
         console.log(dim('  tambahkan --confirm untuk mengirim'));
         return;
       }
       const r = await callFn(FN.start, {});
       if (r.status === 200) {
         const res = r.json?.result ?? r.json;
-        ok(`${FN.start} OK · ${JSON.stringify(res).slice(0, 120)}`);
-        info('sesi berjalan 6 jam · 36 poin maksimal');
+        ok(`${FN.start} OK · ${JSON.stringify(res).slice(0, 140)}`);
+        info('sesi berjalan 6 jam · maksimal 36 poin');
         return;
       }
-      return fail(`${FN.start} gagal (${r.status}) · ${JSON.stringify(r.json?.error || r.text).slice(0, 160)}`);
+      const msg = r.json?.error?.message || r.json?.error?.status || r.text.slice(0, 160);
+      fail(`${FN.start} gagal (${r.status}) · ${msg}`);
+      if (r.status === 403) console.log(dim('  403 → fungsi mewajibkan App Check / attestation perangkat'));
+      return;
     }
+
+    const { path: p, doc } = await userDocPath();
+    if (!p) return warn('dokumen user tidak ditemukan');
+
     if (action === 'stop') {
+      const endKey = pickField(doc, F.endAt);
+      if (!endKey) {
+        console.log('');
+        warn('tidak ada field sesi yang bisa dihentikan dari klien');
+        console.log(dim('  sesi 6 jam berjalan sampai habis; klaim lewat: node binox.js claim --confirm'));
+        return;
+      }
       if (!process.argv.includes('--confirm')) return warn('akan menghentikan sesi · tambahkan --confirm');
       const r = await patchDoc(p, { [endKey]: new Date() });
       if (r.denied) return fail('ditolak Firestore rules');
       if (r.error) return fail(`gagal: ${r.error}`);
       return ok('sesi dihentikan');
     }
+
     console.log('');
     renderState(p, doc);
   },
