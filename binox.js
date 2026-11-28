@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -471,30 +471,42 @@ const cmds = {
 
     if (gain <= 0) return warn('belum ada yang bisa diklaim');
 
-    // jalur utama: callable Cloud Function (server yang menghitung)
-    if (process.argv.includes('--confirm') && !process.argv.includes('--manual')) {
-      const r = await callFn('claimReward', {});
-      if (r.status === 200) {
-        const d2 = r.json?.result ?? r.json;
-        ok(`claimReward dipanggil server · ${JSON.stringify(d2).slice(0, 120)}`);
-        console.log(dim('  cek saldo: node binox.js me'));
-        return;
-      }
-      warn(`claimReward gagal (${r.status}) — coba jalur tulis manual`);
-    }
-    if (!process.argv.includes('--confirm')) {
+    if (elapsedH < capH && !process.argv.includes('--force')) {
       console.log('');
-      warn('akan menulis: ' + [claimKey, balKey, earnedKey].filter(Boolean).join(', '));
-      console.log(dim('  tambahkan --confirm untuk mengirim'));
+      warn(`sesi belum penuh · ${gain}/${ENV.CLAIM_MAX_POINTS} PTS`);
+      console.log(dim(`  penuh dalam ${(capH - elapsedH).toFixed(1)} jam — klaim lebih awal = poin hangus`));
       return;
     }
 
-    const patch = { [claimKey]: new Date(), [balKey]: balance + gain };
-    if (earnedKey) patch[earnedKey] = Number(doc[earnedKey] || 0) + gain;
-    const r = await patchDoc(p, patch);
-    if (r.denied) return fail('ditolak Firestore rules');
-    if (r.error) return fail(`gagal: ${r.error}`);
-    ok(`klaim terkirim · +${num(gain)} PTS → ${num(balance + gain)} PTS`);
+    console.log('');
+    info('klaim dilakukan di aplikasi BINOX (server-side, tidak bisa dari terminal)');
+    console.log(dim('  yang bisa script lakukan: memberi tahu kapan waktunya.'));
+    console.log('');
+    console.log(dim('  buka app → tab Mining → tombol klaim muncul saat sesi penuh'));
+    console.log(dim('  setelah klaim, tekan START MINING lagi untuk sesi berikutnya'));
+  },
+
+  async watch() {
+    const everyMin = Number(process.env.WATCH_MIN || 10);
+    console.log(dim(`mode pantau · cek tiap ${everyMin} menit · Ctrl+C untuk berhenti`));
+    for (;;) {
+      const { path: p, doc } = await userDocPath().catch(() => ({ path: null }));
+      if (!p) { warn('dokumen user tidak ditemukan'); return; }
+      const claimKey = pickField(doc, F.lastClaimTime);
+      const balKey = pickField(doc, F.points);
+      const last = claimKey && doc[claimKey] ? new Date(doc[claimKey]) : null;
+      const elapsedH = last ? (Date.now() - last.getTime()) / 3.6e6 : 0;
+      const accrued = Math.min(Math.floor((elapsedH * 3600) / ENV.CLAIM_SPP), ENV.CLAIM_MAX_POINTS);
+      const capH = (ENV.CLAIM_MAX_POINTS * ENV.CLAIM_SPP) / 3600;
+      const left = Math.max(0, capH - elapsedH);
+      const ts = new Date().toISOString().slice(11, 19);
+
+      const bar = '█'.repeat(Math.round((accrued / ENV.CLAIM_MAX_POINTS) * 20)).padEnd(20, dim('░'));
+      console.log(`${dim(ts)} ${bar} ${bold(accrued + '/' + ENV.CLAIM_MAX_POINTS)} PTS ${dim('· saldo ' + num(doc[balKey] ?? 0))}`);
+      if (left <= 0) ok('sesi penuh — buka app untuk klaim, lalu START MINING lagi');
+      else console.log(dim(`  penuh dalam ${Math.floor(left)}j ${Math.round((left % 1) * 60)}m`));
+      await sleep(everyMin * 60_000);
+    }
   },
 
   async writecheck() {
@@ -735,7 +747,8 @@ async function main() {
       ['discover', 'cari path dokumen & koleksi yang bisa dibaca'],
       ['state', 'ringkas: poin · sesi mining · check-in'],
       ['mine start|stop --confirm', 'atur sesi mining'],
-      ['claim [--confirm]', 'klaim berbasis lastClaimTime (6–7 jam)'],
+      ['claim', 'cek apakah sesi sudah penuh (klaim tetap di app)'],
+      ['watch', 'pantau progres sesi + pengingat klaim'],
       ['writecheck', 'uji apakah rules mengizinkan tulis (nilai sama)'],
       ['checkin [--confirm]', 'check-in harian + streak'],
       ['snapshot [--diff]', 'rekam dokumen, lalu bandingkan untuk melihat field baru'],
