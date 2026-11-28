@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.2';
+const VERSION = '2.0.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -200,6 +200,9 @@ async function patchDoc(pathStr, obj, { merge = true } = {}) {
  * Endpoint: https://<region>-<project>.cloudfunctions.net/<nama>
  * Body: { data: ... } · Auth: Bearer <idToken>
  */
+/** nama fungsi yang sudah diverifikasi ada (preflight OPTIONS → 204) */
+const FN = { start: 'startMining', claim: 'claimMining' };
+
 async function callFn(name, data = {}) {
   const token = await ensureToken();
   const url = `https://${ENV.FN_REGION}-${ENV.PROJECT}.cloudfunctions.net/${name}`;
@@ -396,26 +399,21 @@ const cmds = {
     }
 
     if (action === 'start') {
-      if (process.argv.includes('--confirm')) {
-        const r = await callFn('startMining', {});
-        if (r.status === 200) {
-          ok(`startMining dipanggil · ${JSON.stringify(r.json?.result ?? r.json).slice(0, 100)}`);
-          return;
-        }
-        warn(`startMining gagal (${r.status}) — coba jalur tulis field`);
-      }
       if (!process.argv.includes('--confirm')) {
         console.log('');
-        warn('akan menulis startAt + endAt (24 jam) ke Firestore');
-        console.log(dim('  tambahkan --confirm untuk benar-benar mengirim'));
+        info(`akan memanggil Cloud Function ${FN.start}`);
+        console.log(dim('  server yang memulai sesi 6 jam — script tidak menulis apa pun ke Firestore'));
+        console.log(dim('  tambahkan --confirm untuk mengirim'));
         return;
       }
-      const now = new Date();
-      const end = new Date(now.getTime() + 24 * 3600_000);
-      const r = await patchDoc(p, { [startKey]: now, [endKey]: end });
-      if (r.denied) return fail('ditolak Firestore rules — sesi mining hanya boleh dimulai dari aplikasi');
-      if (r.error) return fail(`gagal: ${r.error}`);
-      return ok(`sesi dimulai · berakhir ${end.toISOString().slice(0, 16).replace('T', ' ')}`);
+      const r = await callFn(FN.start, {});
+      if (r.status === 200) {
+        const res = r.json?.result ?? r.json;
+        ok(`${FN.start} OK · ${JSON.stringify(res).slice(0, 120)}`);
+        info('sesi berjalan 6 jam · 36 poin maksimal');
+        return;
+      }
+      return fail(`${FN.start} gagal (${r.status}) · ${JSON.stringify(r.json?.error || r.text).slice(0, 160)}`);
     }
     if (action === 'stop') {
       if (!process.argv.includes('--confirm')) return warn('akan menghentikan sesi · tambahkan --confirm');
@@ -488,12 +486,23 @@ const cmds = {
       return;
     }
 
-    console.log('');
-    info('klaim dilakukan di aplikasi BINOX (server-side, tidak bisa dari terminal)');
-    console.log(dim('  yang bisa script lakukan: memberi tahu kapan waktunya.'));
-    console.log('');
-    console.log(dim('  buka app → tab Mining → tombol klaim muncul saat sesi penuh'));
-    console.log(dim('  setelah klaim, tekan START MINING lagi untuk sesi berikutnya'));
+    if (!process.argv.includes('--confirm')) {
+      console.log('');
+      info(`akan memanggil Cloud Function ${FN.claim}`);
+      console.log(dim('  poin dihitung & ditambahkan server · script tidak menulis saldo'));
+      console.log(dim('  tambahkan --confirm untuk mengirim'));
+      return;
+    }
+    const r = await callFn(FN.claim, {});
+    if (r.status === 200) {
+      const res = r.json?.result ?? r.json;
+      ok(`${FN.claim} OK · ${JSON.stringify(res).slice(0, 140)}`);
+      console.log(dim('  cek saldo: node binox.js me'));
+      return;
+    }
+    const msg = r.json?.error?.message || r.json?.error?.status || r.text.slice(0, 140);
+    fail(`${FN.claim} gagal (${r.status}) · ${msg}`);
+    if (r.status === 400) console.log(dim('  biasanya berarti sesi belum penuh atau belum ada sesi aktif'));
   },
 
   async watch() {
@@ -546,7 +555,7 @@ const cmds = {
       console.log('');
       console.log(`${bold('fn')} <nama> [--data '<json>']`);
       console.log(dim('  contoh: node binox.js fn claimReward --data \'{}\''));
-      console.log(dim('  kandidat dari bundle: startMining, claimReward, setMining, spin'));
+      console.log(dim('  terverifikasi ada: startMining, claimMining'));
       process.exitCode = 1;
       return;
     }
@@ -674,8 +683,15 @@ const cmds = {
           const interval = ENV.POLL_MIN > 0 ? ENV.POLL_MIN / 60 : 6 + Math.random();
           const capH = (ENV.CLAIM_MAX_POINTS * ENV.CLAIM_SPP) / 3600;
           if (elapsed >= capH) {
-            // klaim dihitung server — script HANYA memberi tahu, tidak menulis saldo
-            ok(`${ENV.CLAIM_MAX_POINTS}/${ENV.CLAIM_MAX_POINTS} PTS penuh — buka app untuk klaim, lalu START MINING`);
+            const rc = await callFn(FN.claim, {});
+            if (rc.status === 200) {
+              ok(`klaim OK · ${JSON.stringify(rc.json?.result ?? rc.json).slice(0, 100)}`);
+              const rs = await callFn(FN.start, {});
+              if (rs.status === 200) ok('sesi baru dimulai (6 jam)');
+              else warn(`start gagal (${rs.status}) · ${JSON.stringify(rs.json?.error || rs.text).slice(0, 100)}`);
+            } else {
+              warn(`klaim gagal (${rc.status}) · ${JSON.stringify(rc.json?.error || rc.text).slice(0, 120)}`);
+            }
           } else if (!QUIET) {
             info(`belum penuh · sisa ${(capH - elapsed).toFixed(1)} jam (${Math.min(Math.floor((elapsed * 3600) / ENV.CLAIM_SPP), ENV.CLAIM_MAX_POINTS)}/${ENV.CLAIM_MAX_POINTS} PTS)`);
           }
@@ -752,7 +768,7 @@ async function main() {
       ['discover', 'cari path dokumen & koleksi yang bisa dibaca'],
       ['state', 'ringkas: poin · sesi mining · check-in'],
       ['mine start|stop --confirm', 'atur sesi mining'],
-      ['claim', 'cek apakah sesi sudah penuh (klaim tetap di app)'],
+      ['claim [--confirm]', 'klaim lewat Cloud Function (server yang menghitung)'],
       ['watch', 'pantau progres sesi + pengingat klaim'],
       ['writecheck', 'uji apakah rules mengizinkan tulis (nilai sama)'],
       ['checkin [--confirm]', 'check-in harian + streak'],

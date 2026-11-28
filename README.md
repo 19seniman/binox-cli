@@ -57,6 +57,25 @@ Semua penulisan memakai `updateMask` dan **hanya field yang sudah ada** di dokum
 (nama field dideteksi otomatis: `points|pts|balance`, `miningEndsAt|endAt|...`,
 `lastCheckIn|checkInAt`, `streak|streakCount`).
 
+## Start & claim lewat Cloud Function
+
+Dua fungsi aplikasi sudah diverifikasi ada (preflight `OPTIONS` → 204):
+
+```
+POST https://us-central1-binoxchain.cloudfunctions.net/startMining
+POST https://us-central1-binoxchain.cloudfunctions.net/claimMining
+Authorization: Bearer <idToken>      body: {"data":{}}
+```
+
+```bash
+node binox.js mine start --confirm
+node binox.js claim --confirm
+node binox.js auto
+```
+
+Poin sepenuhnya dihitung server. Script **tidak** menulis `balance`/`totalEarned` ke Firestore —
+tidak ada angka yang dibuat dari udara.
+
 ## Klaim otomatis — butuh satu pengukuran
 
 Firestore rules mengizinkan klien menulis ke `users/{uid}` (dibuktikan `writecheck`), tapi
