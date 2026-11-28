@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -40,6 +40,7 @@ const BASE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ENV = {
   API_KEY: process.env.FIREBASE_API_KEY || 'AIzaSyBmtrgahSEWkFmV92qmwoinECFHcVWsWFk',
   PROJECT: process.env.FIREBASE_PROJECT || 'binoxchain',
+  FN_REGION: process.env.FN_REGION || 'us-central1',
   EMAIL: (process.env.EMAIL || '').trim(),
   PASSWORD: process.env.PASSWORD || '',
   UID: (process.env.UID || '').trim(),
@@ -191,6 +192,23 @@ async function patchDoc(pathStr, obj, { merge = true } = {}) {
   if (r.status === 403) return { denied: true };
   if (r.status >= 400) return { error: r.json?.error?.message || `http_${r.status}` };
   return { doc: fsToObj(r.json) };
+}
+
+// ───────────────────────────────────── cloud functions ─────────────────────────────────────
+/**
+ * Panggil callable Cloud Function milik aplikasi.
+ * Endpoint: https://<region>-<project>.cloudfunctions.net/<nama>
+ * Body: { data: ... } · Auth: Bearer <idToken>
+ */
+async function callFn(name, data = {}) {
+  const token = await ensureToken();
+  const url = `https://${ENV.FN_REGION}-${ENV.PROJECT}.cloudfunctions.net/${name}`;
+  const r = await http(url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: { data },
+  });
+  return { status: r.status, json: r.json, text: r.text, url };
 }
 
 // ───────────────────────────────────── domain helper ─────────────────────────────────────
@@ -368,6 +386,14 @@ const cmds = {
     if (!endKey || !startKey) return warn('field sesi mining tidak dikenali — kirim: node binox.js me --json');
 
     if (action === 'start') {
+      if (process.argv.includes('--confirm')) {
+        const r = await callFn('startMining', {});
+        if (r.status === 200) {
+          ok(`startMining dipanggil · ${JSON.stringify(r.json?.result ?? r.json).slice(0, 100)}`);
+          return;
+        }
+        warn(`startMining gagal (${r.status}) — coba jalur tulis field`);
+      }
       if (!process.argv.includes('--confirm')) {
         console.log('');
         warn('akan menulis startAt + endAt (24 jam) ke Firestore');
@@ -444,6 +470,18 @@ const cmds = {
     console.log(`  ${dim('perolehan')} ${bold('+' + num(gain))} PTS ${dim('(' + Math.round(elapsedSec / 60) + ' menit' + (raw > gain ? ', kena cap' : '') + ')')}`);
 
     if (gain <= 0) return warn('belum ada yang bisa diklaim');
+
+    // jalur utama: callable Cloud Function (server yang menghitung)
+    if (process.argv.includes('--confirm') && !process.argv.includes('--manual')) {
+      const r = await callFn('claimReward', {});
+      if (r.status === 200) {
+        const d2 = r.json?.result ?? r.json;
+        ok(`claimReward dipanggil server · ${JSON.stringify(d2).slice(0, 120)}`);
+        console.log(dim('  cek saldo: node binox.js me'));
+        return;
+      }
+      warn(`claimReward gagal (${r.status}) — coba jalur tulis manual`);
+    }
     if (!process.argv.includes('--confirm')) {
       console.log('');
       warn('akan menulis: ' + [claimKey, balKey, earnedKey].filter(Boolean).join(', '));
@@ -477,6 +515,36 @@ const cmds = {
     } else {
       ok('rules MENGIZINKAN tulis ke dokumen ini');
       console.log(dim('  hati-hati: jangan pernah menulis balance/totalEarned — itu memalsukan poin'));
+    }
+  },
+
+  async fn() {
+    const name = posArgs()[1];
+    if (!name) {
+      console.log('');
+      console.log(`${bold('fn')} <nama> [--data '<json>']`);
+      console.log(dim('  contoh: node binox.js fn claimReward --data \'{}\''));
+      console.log(dim('  kandidat dari bundle: startMining, claimReward, setMining, spin'));
+      process.exitCode = 1;
+      return;
+    }
+    const di = process.argv.indexOf('--data');
+    let data = {};
+    if (di > -1) {
+      try { data = JSON.parse(process.argv[di + 1] || '{}'); } catch { return warn('--data bukan JSON valid'); }
+    }
+    info(`POST ${ENV.FN_REGION}-${ENV.PROJECT}/${name}`);
+    const r = await callFn(name, data);
+    if (JSON_OUT) return console.log(JSON.stringify(r, null, 2));
+    if (r.status === 200) {
+      ok(`respons 200`);
+      console.log(JSON.stringify(r.json, null, 2).slice(0, 900));
+    } else {
+      const msg = r.json?.error?.message || r.json?.error?.status || r.text.slice(0, 200);
+      warn(`status ${r.status} · ${msg}`);
+      if (r.status === 404) console.log(dim('  nama fungsi atau region salah — kandidat: startMining, claimReward, setMining'));
+      if (r.status === 401) console.log(dim('  token kedaluwarsa — jalankan login ulang'));
+      if (/not found/i.test(String(msg))) console.log(dim('  fungsi tidak ada di region ini (coba FN_REGION=europe-west1 / asia-southeast1)'));
     }
   },
 
@@ -672,6 +740,7 @@ async function main() {
       ['checkin [--confirm]', 'check-in harian + streak'],
       ['snapshot [--diff]', 'rekam dokumen, lalu bandingkan untuk melihat field baru'],
       ['tasks', 'daftar task dari Firestore'],
+      ['fn <nama> [--data]', 'panggil callable Cloud Function'],
       ['game [--probe]', 'status mini-game'],
       ['auto', 'loop: check-in + restart sesi + klaim tiap 6–7 jam'],
       ['debug', 'tes Firebase, token, dan akses dokumen'],
