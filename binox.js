@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '2.0.1';
+const VERSION = '2.0.2';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -400,6 +400,11 @@ const cmds = {
         return;
       }
       const msg = r.json?.error?.message || r.json?.error?.status || r.text.slice(0, 160);
+      if (r.status === 409) {
+        ok('sesi mining sudah aktif — tidak perlu start lagi');
+        console.log(dim('  tunggu 6 jam, lalu: node binox.js claim --confirm'));
+        return;
+      }
       fail(`${FN.start} gagal (${r.status}) · ${msg}`);
       if (r.status === 403) console.log(dim('  403 → fungsi mewajibkan App Check / attestation perangkat'));
       return;
@@ -502,8 +507,12 @@ const cmds = {
       return;
     }
     const msg = r.json?.error?.message || r.json?.error?.status || r.text.slice(0, 140);
+    if (/no (active )?session|not (finished|complete)|nothing to claim|already claimed/i.test(String(msg))) {
+      warn(`belum bisa klaim · ${msg}`);
+      console.log(dim('  sesi harus berjalan penuh 6 jam (36 poin) sebelum klaim'));
+      return;
+    }
     fail(`${FN.claim} gagal (${r.status}) · ${msg}`);
-    if (r.status === 400) console.log(dim('  biasanya berarti sesi belum penuh atau belum ada sesi aktif'));
   },
 
   async watch() {
@@ -689,6 +698,7 @@ const cmds = {
               ok(`klaim OK · ${JSON.stringify(rc.json?.result ?? rc.json).slice(0, 100)}`);
               const rs = await callFn(FN.start, {});
               if (rs.status === 200) ok('sesi baru dimulai (6 jam)');
+              else if (rs.status === 409) info('sesi sudah aktif');
               else warn(`start gagal (${rs.status}) · ${JSON.stringify(rs.json?.error || rs.text).slice(0, 100)}`);
             } else {
               warn(`klaim gagal (${rc.status}) · ${JSON.stringify(rc.json?.error || rc.text).slice(0, 120)}`);
