@@ -90,6 +90,8 @@ async function http(url, { method = 'GET', headers = {}, body, timeout = 25_000 
 }
 
 // ───────────────────────────────────── state (satu akun) ─────────────────────────────────────
+const statePath = path.isAbsolute(ENV.STATE_FILE) ? ENV.STATE_FILE : path.join(BASE_DIR, ENV.STATE_FILE);
+
 function loadState() {
   try { return JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch { return {}; }
 }
