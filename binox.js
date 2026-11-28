@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '3.0.0';
+const VERSION = '3.1.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -89,52 +89,15 @@ async function http(url, { method = 'GET', headers = {}, body, timeout = 25_000 
   return { status: res.status, json, text };
 }
 
-// ───────────────────────────────────── state (multi akun) ─────────────────────────────────────
-const accountsPath = path.join(BASE_DIR, 'accounts.json');
-
-function loadDb() {
-  let db = { active: 'main', accounts: {} };
-  try { db = JSON.parse(fs.readFileSync(accountsPath, 'utf8')); } catch { /* belum ada */ }
-  // migrasi dari .binox.json satu-akun
-  if (!Object.keys(db.accounts || {}).length) {
-    try {
-      const old = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-      if (old.idToken || old.refreshToken) {
-        db.accounts = { main: { email: old.email, uid: old.uid, idToken: old.idToken, refreshToken: old.refreshToken, expiresAt: old.expiresAt } };
-        db.active = 'main';
-      }
-    } catch { /* tidak ada */ }
-  }
-  return { active: db.active || 'main', accounts: db.accounts || {} };
+// ───────────────────────────────────── state (satu akun) ─────────────────────────────────────
+function loadState() {
+  try { return JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch { return {}; }
 }
-
-function saveDb(db) {
-  try { fs.writeFileSync(accountsPath, JSON.stringify(db, null, 2), { mode: 0o600 }); } catch (e) { warn(`accounts: ${e.message}`); }
+function saveState(patch) {
+  const next = { ...loadState(), ...patch, savedAt: new Date().toISOString() };
+  try { fs.writeFileSync(statePath, JSON.stringify(next, null, 2), { mode: 0o600 }); } catch (e) { warn(`state: ${e.message}`); }
+  return next;
 }
-
-let CURRENT_LABEL = '';
-function accountLabel() {
-  if (CURRENT_LABEL) return CURRENT_LABEL;
-  const i = process.argv.indexOf('--account');
-  if (i > -1 && process.argv[i + 1]) return process.argv[i + 1];
-  return loadDb().active || 'main';
-}
-
-function getAccount(label = accountLabel()) {
-  return loadDb().accounts[label] || null;
-}
-
-function setAccount(label, patch) {
-  const db = loadDb();
-  db.accounts[label] = { ...(db.accounts[label] || {}), ...patch, updatedAt: new Date().toISOString() };
-  if (!db.active) db.active = label;
-  saveDb(db);
-  return db.accounts[label];
-}
-
-/** kompatibilitas: kode lama memakai loadState/saveState */
-const loadState = () => ({ ...(getAccount() || {}), label: accountLabel() });
-const saveState = (patch) => setAccount(accountLabel(), patch);
 
 // ───────────────────────────────────── anti-bot ─────────────────────────────────────
 const PACE = {
@@ -142,7 +105,6 @@ const PACE = {
   max: Number(process.env.HUMAN_MAX_MS || 2600),
   off: process.env.NO_PACING === '1',
 };
-
 const rand = (a, b) => a + Math.random() * (b - a);
 
 /** jeda acak sebelum aksi — meniru ritme manusia */
@@ -151,11 +113,11 @@ async function humanPause(multiplier = 1) {
   await sleep(rand(PACE.min, PACE.max) * multiplier);
 }
 
-/** jitter untuk jadwal klaim: +45s s/d 3 menit, tidak pernah tepat di detik yang sama */
+/** jitter jadwal klaim: +45 s s/d 180 s, tidak pernah tepat di detik yang sama */
 const claimJitterSec = () => Math.round(rand(45, 180));
 
 // ───────────────────────────────────── auth ─────────────────────────────────────
-const TOKENS = new Map(); // label -> idToken
+let TOKEN = '';
 
 async function signIn(email, password) {
   await humanPause();
@@ -180,19 +142,18 @@ async function refreshProper(refreshToken) {
   return json;
 }
 
-async function ensureToken(label = accountLabel()) {
-  if (TOKENS.has(label)) return TOKENS.get(label);
-  const acc = getAccount(label);
-  if (!acc) throw new Error(`akun "${label}" belum login — jalankan: node binox.js login --account ${label}`);
-  if (acc.idToken && acc.expiresAt && Date.now() < acc.expiresAt - 60_000) {
-    TOKENS.set(label, acc.idToken);
-    return acc.idToken;
+async function ensureToken() {
+  if (TOKEN) return TOKEN;
+  const st = loadState();
+  if (st.idToken && st.expiresAt && Date.now() < st.expiresAt - 60_000) {
+    TOKEN = st.idToken;
+    return TOKEN;
   }
-  if (!acc.refreshToken) throw new Error(`akun "${label}" tidak punya refresh token — login ulang`);
-  const r = await refreshProper(acc.refreshToken);
-  TOKENS.set(label, r.id_token);
-  setAccount(label, { idToken: r.id_token, refreshToken: r.refresh_token, expiresAt: Date.now() + Number(r.expires_in || 3600) * 1000 });
-  return r.id_token;
+  if (!st.refreshToken) throw new Error('belum login — jalankan: node binox.js login');
+  const r = await refreshProper(st.refreshToken);
+  TOKEN = r.id_token;
+  saveState({ idToken: r.id_token, refreshToken: r.refresh_token, expiresAt: Date.now() + Number(r.expires_in || 3600) * 1000 });
+  return TOKEN;
 }
 
 // ───────────────────────────────────── firestore ─────────────────────────────────────
@@ -354,72 +315,6 @@ function renderState(pathStr, doc) {
 }
 
 
-// ───────────────────────────────────── multi-akun: auto ─────────────────────────────────────
-async function runAutoAll() {
-  const labels = Object.keys(loadDb().accounts);
-  if (!labels.length) return warn('belum ada akun — jalankan: node binox.js login --account nama');
-  console.log(dim(`mode auto multi-akun · ${labels.length} akun · jeda antar akun ${Math.round(PACE.min / 1000)}–${Math.round(PACE.max / 1000)}s`));
-
-  let round = 0;
-  for (;;) {
-    round += 1;
-    let waitSec = 6 * 3600;
-
-    for (const label of labels) {
-      CURRENT_LABEL = label;
-      console.log('');
-      console.log(`${bold('@' + label)}`);
-
-      try {
-        const { path: p, doc } = await userDocPath();
-        if (p) {
-          const balKey = pickField(doc, F.points);
-          const claimKey = pickField(doc, F.lastClaimTime);
-          console.log(`  ${dim('saldo ')} ${bold(num(doc[balKey] ?? 0))} PTS${claimKey ? dim(' · klaim ' + new Date(doc[claimKey]).toISOString().slice(5, 16).replace('T', ' ')) : ''}`);
-        }
-
-        const rc = await callFn(FN.claim, {});
-        if (rc.status === 200) {
-          ok(`klaim OK · ${JSON.stringify(rc.json?.result ?? rc.json).slice(0, 90)}`);
-          const rs = await callFn(FN.start, {});
-          if (rs.status === 200) ok('sesi baru dimulai');
-          else if (rs.status === 409) info('sesi sudah aktif');
-          else warn(`start gagal (${rs.status})`);
-          waitSec = Math.min(waitSec, 6 * 3600);
-        } else {
-          const msg = String(rc.json?.error?.message || rc.text || '');
-          const left = remainingSeconds(msg);
-          if (left !== null) {
-            info(`sisa ${Math.floor(left / 3600)}j ${Math.round((left % 3600) / 60)}m`);
-            waitSec = Math.min(waitSec, left);
-          } else if (/no (active )?session/i.test(msg)) {
-            info('belum ada sesi — memulai');
-            const rs = await callFn(FN.start, {});
-            if (rs.status === 200) ok('sesi dimulai');
-            else warn(`start gagal (${rs.status})`);
-            waitSec = Math.min(waitSec, 6 * 3600);
-          } else {
-            warn(`klaim gagal (${rc.status}) · ${msg.slice(0, 100)}`);
-            waitSec = Math.min(waitSec, 15 * 60);
-          }
-        }
-      } catch (e) {
-        warn(`${label}: ${e.message}`);
-      }
-
-      await humanPause(2); // jarak antar akun, bukan beruntun
-    }
-
-    CURRENT_LABEL = '';
-    if (ENV.MAX_ROUNDS && round >= ENV.MAX_ROUNDS) break;
-
-    const w = Math.min(waitSec, 6 * 3600) + claimJitterSec();
-    console.log('');
-    console.log(dim(`tidur ${Math.floor(w / 3600)}j ${Math.round((w % 3600) / 60)}m (jitter ${claimJitterSec()}s)…`));
-    await sleep(w * 1000);
-  }
-}
-
 // ───────────────────────────────────── commands ─────────────────────────────────────
 const cmds = {
   async login() {
@@ -431,18 +326,17 @@ const cmds = {
       const password = ENV.PASSWORD || (await ask('password : '));
       if (!email || !password) return warn('email/password kosong');
 
-      const label = accountLabel();
-      info(`login ke Firebase · akun "${label}"`);
+      info('login ke Firebase…');
       const res = await signIn(email, password);
-      setAccount(label, {
+      saveState({
         email,
         uid: res.localId,
         idToken: res.idToken,
         refreshToken: res.refreshToken,
         expiresAt: Date.now() + Number(res.expiresIn || 3600) * 1000,
       });
-      TOKENS.set(label, res.idToken);
-      ok(`login berhasil · uid ${res.localId} · label "${label}"`);
+      TOKEN = res.idToken;
+      ok(`login berhasil · uid ${res.localId}`);
       console.log('');
       const { path: p, doc } = await userDocPath();
       if (p) renderState(p, doc);
@@ -721,56 +615,6 @@ const cmds = {
     }
   },
 
-  async account() {
-    const action = posArgs()[1] || 'list';
-    const db = loadDb();
-    const labels = Object.keys(db.accounts);
-
-    if (action === 'list' || !action) {
-      if (!labels.length) return warn('belum ada akun — jalankan: node binox.js login --account nama');
-      console.log('');
-      table(['LABEL', 'EMAIL', 'UID', 'TOKEN', 'AKTIF'], labels.map((l) => {
-        const a = db.accounts[l];
-        const left = a.expiresAt ? Math.max(0, Math.round((a.expiresAt - Date.now()) / 60000)) : 0;
-        return [
-          l,
-          a.email || '-',
-          String(a.uid || '-').slice(0, 10),
-          a.refreshToken ? ('ok ' + left + 'm') : 'kosong',
-          l === db.active ? green('ya') : dim('-'),
-        ];
-      }), ['l', 'l', 'l', 'l', 'l']);
-      return;
-    }
-
-    if (action === 'use') {
-      const label = posArgs()[2];
-      if (!label || !db.accounts[label]) return warn(`akun "${label}" tidak ada`);
-      saveDb({ ...db, active: label });
-      return ok(`akun aktif → ${label}`);
-    }
-
-    if (action === 'remove') {
-      const label = posArgs()[2];
-      if (!label || !db.accounts[label]) return warn(`akun "${label}" tidak ada`);
-      delete db.accounts[label];
-      if (db.active === label) db.active = Object.keys(db.accounts)[0] || 'main';
-      saveDb(db);
-      TOKENS.delete(label);
-      return ok(`akun "${label}" dihapus`);
-    }
-
-    if (action === 'add') {
-      const label = posArgs()[2];
-      if (!label) return warn('contoh: node binox.js account add akun2');
-      process.argv.push('--account', label);
-      CURRENT_LABEL = label;
-      return cmds.login();
-    }
-
-    warn('perintah: account list | add <label> | use <label> | remove <label>');
-  },
-
   async snapshot() {
     const { path: p, doc } = await userDocPath();
     if (!p) return warn('dokumen user tidak ditemukan');
@@ -836,7 +680,6 @@ const cmds = {
   },
 
   async auto() {
-    if (process.argv.includes('--all')) return runAutoAll();
     console.log(dim('mode auto · jadwal mengikuti server (klaim → start → tunggu sisa sesi)'));
     let round = 0;
     for (;;) {
@@ -942,8 +785,7 @@ async function main() {
     console.log(`${bold('binox.js')} ${dim('v' + VERSION)}`);
     console.log('');
     table(['PERINTAH', 'KETERANGAN'], [
-      ['login [--account X]', 'email + password Firebase (per akun)'],
-      ['account list|add|use|remove', 'kelola banyak akun'],
+      ['login', 'email + password Firebase'],
       ['me', 'dokumen user (poin, mining, check-in)'],
       ['discover', 'cari path dokumen & koleksi yang bisa dibaca'],
       ['state', 'ringkas: poin · sesi mining · check-in'],
@@ -956,7 +798,7 @@ async function main() {
       ['tasks', 'daftar task dari Firestore'],
       ['fn <nama> [--data]', 'panggil callable Cloud Function'],
       ['game [--probe]', 'status mini-game'],
-      ['auto [--all]', 'klaim+start otomatis; --all untuk semua akun'],
+      ['auto', 'klaim + start otomatis, jadwal dari server'],
       ['debug', 'tes Firebase, token, dan akses dokumen'],
     ], ['l', 'l']);
     console.log(`\n${dim('contoh:')} node binox.js login`);

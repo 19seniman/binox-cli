@@ -68,18 +68,10 @@ Semua penulisan memakai `updateMask` dan **hanya field yang sudah ada** di dokum
 (nama field dideteksi otomatis: `points|pts|balance`, `miningEndsAt|endAt|...`,
 `lastCheckIn|checkInAt`, `streak|streakCount`).
 
-## Multi akun
+## Satu akun
 
-```bash
-node binox.js login --account utama      # akun 1
-node binox.js login --account kedua      # akun 2
-node binox.js account list               # lihat semua
-node binox.js account use kedua          # jadikan aktif
-node binox.js auto --all                 # jalankan semua akun berurutan
-```
-
-Kredensial tersimpan di `accounts.json` (mode 600) — masuk `.gitignore`, tidak pernah ikut push.
-`.binox.json` lama otomatis dimigrasi jadi akun `main`.
+Login sekali, token disimpan di `.binox.json` (mode 600, masuk `.gitignore`).
+Tidak ada dukungan multi akun — satu akun per salinan folder.
 
 ## Anti-bot
 
