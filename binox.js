@@ -1,0 +1,536 @@
+#!/usr/bin/env node
+/**
+ * binox.js — CLI BINOX CHAIN (com.binox.chain)
+ * author 19Seniman
+ *
+ * Login Firebase (email + password), lalu baca/tulis Firestore lewat REST.
+ * Semua data aplikasi ini ada di Firestore — tidak ada REST API sendiri.
+ */
+import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
+
+const VERSION = '1.0.0';
+const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
+const JSON_OUT = process.argv.includes('--json');
+const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
+const C = (c) => (s) => (NO_COLOR ? String(s) : `\u001b[${c}m${s}\u001b[0m`);
+const dim = C('2'), bold = C('1'), cyan = C('36'), green = C('32'), yellow = C('33'), red = C('31');
+
+// ───────────────────────────────────── banner ─────────────────────────────────────
+function banner() {
+  if (QUIET || !process.stdout.isTTY || JSON_OUT) return;
+  const w = 46;
+  const line = (l, r) => dim(l + '─'.repeat(w) + r);
+  const row = (a, b) => dim('│') + ' ' + bold(a.padEnd(9)) + ' ' + String(b).padEnd(w - 11) + dim('│');
+  console.log('');
+  console.log(line('┌', '┐'));
+  console.log(dim('│') + ' ' + cyan(bold('B I N O X')) + dim('  chain · pts'.padEnd(w - 14)) + dim('│'));
+  console.log(row('project', 'BINOX CHAIN · com.binox.chain'));
+  console.log(row('author', '19Seniman'));
+  console.log(row('build', `v${VERSION}`));
+  console.log(line('└', '┘'));
+  console.log('');
+}
+
+// ───────────────────────────────────── config ─────────────────────────────────────
+const BASE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const ENV = {
+  API_KEY: process.env.FIREBASE_API_KEY || 'AIzaSyBmtrgahSEWkFmV92qmwoinECFHcVWsWFk',
+  PROJECT: process.env.FIREBASE_PROJECT || 'binoxchain',
+  EMAIL: (process.env.EMAIL || '').trim(),
+  PASSWORD: process.env.PASSWORD || '',
+  UID: (process.env.UID || '').trim(),
+  POLL_MIN: Number(process.env.CLAIM_EVERY_MIN || 0),   // 0 = acak 6–7 jam
+  MAX_ROUNDS: Number(process.env.MAX_ROUNDS || 0),
+  STATE_FILE: process.env.STATE_FILE || '.binox.json',
+};
+
+const FS_ROOT = `https://firestore.googleapis.com/v1/projects/${ENV.PROJECT}/databases/(default)/documents`;
+
+// ───────────────────────────────────── util ─────────────────────────────────────
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const ok = (m) => console.log(`${green('✔')} ${m}`);
+const warn = (m) => console.log(`${yellow('!')} ${m}`);
+const fail = (m) => console.log(`${red('✖')} ${m}`);
+const info = (m) => console.log(`${cyan('·')} ${m}`);
+const num = (v) => Number(v ?? 0).toLocaleString('en-US', { maximumFractionDigits: 4 });
+
+function table(headers, rows, align = []) {
+  const widths = headers.map((h, i) => Math.max(String(h).length, ...rows.map((r) => String(r[i] ?? '').length)));
+  console.log(headers.map((h, i) => bold(String(h).padEnd(widths[i]))).join('  '));
+  console.log(dim(widths.map((w) => '─'.repeat(w)).join('  ')));
+  for (const r of rows) {
+    console.log(r.map((c, i) => {
+      const s = String(c ?? '');
+      return align[i] === 'r' ? s.padStart(widths[i]) : s.padEnd(widths[i]);
+    }).join('  '));
+  }
+}
+
+async function http(url, { method = 'GET', headers = {}, body, timeout = 25_000 } = {}) {
+  const res = await fetch(url, {
+    method,
+    headers: { accept: 'application/json', ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(timeout),
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch { /* bukan json */ }
+  return { status: res.status, json, text };
+}
+
+// ───────────────────────────────────── state ─────────────────────────────────────
+const statePath = path.isAbsolute(ENV.STATE_FILE) ? ENV.STATE_FILE : path.join(BASE_DIR, ENV.STATE_FILE);
+const loadState = () => { try { return JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch { return {}; } };
+function saveState(patch) {
+  const next = { ...loadState(), ...patch, savedAt: new Date().toISOString() };
+  try { fs.writeFileSync(statePath, JSON.stringify(next, null, 2), { mode: 0o600 }); } catch (e) { warn(`state: ${e.message}`); }
+  return next;
+}
+
+// ───────────────────────────────────── auth ─────────────────────────────────────
+let TOKEN = '';
+
+async function signIn(email, password) {
+  const r = await http(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${ENV.API_KEY}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: { email, password, returnSecureToken: true },
+  });
+  if (r.status !== 200) {
+    const code = r.json?.error?.message || `http_${r.status}`;
+    throw new Error(code);
+  }
+  return r.json; // { idToken, refreshToken, localId, expiresIn }
+}
+
+async function refreshProper(refreshToken) {
+  const res = await fetch(`https://securetoken.googleapis.com/v1/token?key=${ENV.API_KEY}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken }),
+    signal: AbortSignal.timeout(25_000),
+  });
+  const json = await res.json().catch(() => null);
+  if (res.status !== 200) throw new Error(json?.error?.message || `refresh http_${res.status}`);
+  return json; // { id_token, refresh_token, expires_in }
+}
+
+async function ensureToken() {
+  const st = loadState();
+  if (TOKEN) return TOKEN;
+  if (st.idToken && st.expiresAt && Date.now() < st.expiresAt - 60_000) {
+    TOKEN = st.idToken;
+    return TOKEN;
+  }
+  if (st.refreshToken) {
+    const r = await refreshProper(st.refreshToken);
+    TOKEN = r.id_token;
+    saveState({ idToken: r.id_token, refreshToken: r.refresh_token, expiresAt: Date.now() + Number(r.expires_in || 3600) * 1000 });
+    return TOKEN;
+  }
+  throw new Error('belum login — jalankan: node binox.js login');
+}
+
+// ───────────────────────────────────── firestore ─────────────────────────────────────
+const fsValue = (v) => {
+  if (v === null || v === undefined) return { nullValue: null };
+  if (typeof v === 'boolean') return { booleanValue: v };
+  if (typeof v === 'number') return Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v };
+  if (typeof v === 'string') return { stringValue: v };
+  if (v instanceof Date) return { timestampValue: v.toISOString() };
+  if (Array.isArray(v)) return { arrayValue: { values: v.map(fsValue) } };
+  if (typeof v === 'object') return { mapValue: { fields: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fsValue(x)])) } };
+  return { stringValue: String(v) };
+};
+
+const fromFsValue = (fv) => {
+  if (!fv || typeof fv !== 'object') return undefined;
+  if ('stringValue' in fv) return fv.stringValue;
+  if ('integerValue' in fv) return Number(fv.integerValue);
+  if ('doubleValue' in fv) return Number(fv.doubleValue);
+  if ('booleanValue' in fv) return fv.booleanValue;
+  if ('timestampValue' in fv) return fv.timestampValue;
+  if ('nullValue' in fv) return null;
+  if ('mapValue' in fv) return fsToObj(fv.mapValue);
+  if ('arrayValue' in fv) return (fv.arrayValue.values || []).map(fromFsValue);
+  return undefined;
+};
+
+const fsToObj = (doc) => {
+  const fields = doc?.fields || {};
+  return Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, fromFsValue(v)]));
+};
+
+async function getDoc(pathStr) {
+  const token = await ensureToken();
+  const r = await http(`${FS_ROOT}/${pathStr}`, { headers: { authorization: `Bearer ${token}` } });
+  if (r.status === 404) return { missing: true };
+  if (r.status === 403) return { denied: true };
+  if (r.status !== 200) return { error: r.json?.error?.message || `http_${r.status}` };
+  return { doc: fsToObj(r.json), raw: r.json };
+}
+
+async function patchDoc(pathStr, obj, { merge = true } = {}) {
+  const token = await ensureToken();
+  const mask = Object.keys(obj).map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&');
+  const url = `${FS_ROOT}/${pathStr}${mask ? '?' + mask : ''}`;
+  const r = await http(url, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: { fields: Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, fsValue(v)])) },
+  });
+  if (r.status === 403) return { denied: true };
+  if (r.status >= 400) return { error: r.json?.error?.message || `http_${r.status}` };
+  return { doc: fsToObj(r.json) };
+}
+
+// ───────────────────────────────────── domain helper ─────────────────────────────────────
+/** cari field pertama yang ada di dokumen dari daftar kandidat */
+function pickField(obj, names) {
+  for (const n of names) {
+    if (obj && Object.prototype.hasOwnProperty.call(obj, n)) return n;
+  }
+  return null;
+}
+
+const F = {
+  points: ['points', 'pts', 'balance', 'totalPoints', 'pointsBalance'],
+  miningActive: ['miningActive', 'isMining', 'mining', 'miningStarted'],
+  startAt: ['miningStartedAt', 'startAt', 'miningStart', 'miningStartedTime'],
+  endAt: ['miningEndsAt', 'endAt', 'miningEnd', 'sessionEnd', 'miningEndsTime'],
+  lastCheckIn: ['lastCheckIn', 'lastCheckin', 'checkInAt', 'lastDailyCheckIn'],
+  streak: ['streak', 'streakCount', 'checkInStreak', 'dailyStreak'],
+  uid: ['uid', 'userId'],
+};
+
+async function userDocPath() {
+  const st = loadState();
+  const uid = ENV.UID || st.uid;
+  if (!uid) throw new Error('UID belum diketahui — jalankan: node binox.js login');
+  const candidates = [`users/${uid}`, `user/${uid}`, `profiles/${uid}`, `accounts/${uid}`];
+  for (const c of candidates) {
+    const r = await getDoc(c);
+    if (r.doc) return { path: c, doc: r.doc };
+  }
+  return { path: null, doc: null };
+}
+
+function renderState(pathStr, doc) {
+  const ptsKey = pickField(doc, F.points);
+  const endKey = pickField(doc, F.endAt);
+  const startKey = pickField(doc, F.startAt);
+  const streakKey = pickField(doc, F.streak);
+  const checkinKey = pickField(doc, F.lastCheckIn);
+
+  console.log(`  ${dim('dokumen  ')} ${pathStr}`);
+  console.log(`  ${dim('poin     ')} ${bold(num(doc[ptsKey] ?? 0))} PTS ${dim(ptsKey ? '(' + ptsKey + ')' : '(field tidak dikenal)')}`);
+
+  if (endKey) {
+    const end = new Date(doc[endKey]);
+    const active = end.getTime() > Date.now();
+    const left = Math.max(0, end.getTime() - Date.now());
+    const h = Math.floor(left / 3.6e6);
+    const m = Math.floor((left % 3.6e6) / 6e4);
+    console.log(`  ${dim('mining   ')} ${active ? green('aktif') : yellow('berhenti')} ${dim('· sisa ' + h + 'j ' + m + 'm')}`);
+    if (startKey) console.log(`  ${dim('mulai    ')} ${new Date(doc[startKey]).toISOString().slice(0, 16).replace('T', ' ')}`);
+    console.log(`  ${dim('berakhir ')} ${end.toISOString().slice(0, 16).replace('T', ' ')}`);
+  } else {
+    console.log(`  ${dim('mining   ')} ${dim('field sesi tidak ditemukan')}`);
+  }
+  if (streakKey || checkinKey) {
+    const last = checkinKey ? new Date(doc[checkinKey]) : null;
+    const today = new Date().toISOString().slice(0, 10);
+    const done = last && !Number.isNaN(last.getTime()) && last.toISOString().slice(0, 10) === today;
+    console.log(`  ${dim('check-in ')} ${done ? green('sudah hari ini') : yellow('belum hari ini')}${streakKey ? dim(' · streak ' + (doc[streakKey] ?? 0)) : ''}`);
+  }
+}
+
+// ───────────────────────────────────── commands ─────────────────────────────────────
+const cmds = {
+  async login() {
+    const rl = readline.createInterface({ input: process.stdin, terminal: !!process.stdin.isTTY });
+    const it = rl[Symbol.asyncIterator]();
+    const ask = async (q) => { process.stdout.write(q); const { value, done } = await it.next(); if (done) throw new Error('input berakhir'); return String(value || '').trim(); };
+    try {
+      const email = ENV.EMAIL || (await ask('email    : '));
+      const password = ENV.PASSWORD || (await ask('password : '));
+      if (!email || !password) return warn('email/password kosong');
+
+      info('login ke Firebase…');
+      const res = await signIn(email, password);
+      saveState({
+        email,
+        uid: res.localId,
+        idToken: res.idToken,
+        refreshToken: res.refreshToken,
+        expiresAt: Date.now() + Number(res.expiresIn || 3600) * 1000,
+      });
+      TOKEN = res.idToken;
+      ok(`login berhasil · uid ${res.localId}`);
+      console.log('');
+      const { path: p, doc } = await userDocPath();
+      if (p) renderState(p, doc);
+      else warn('dokumen user tidak ditemukan — jalankan: node binox.js discover');
+      console.log('');
+      printEnv();
+    } finally { rl.close(); }
+  },
+
+  async me() {
+    const { path: p, doc } = await userDocPath();
+    if (!p) return warn('dokumen user tidak ditemukan — coba: node binox.js discover');
+    if (JSON_OUT) return console.log(JSON.stringify(doc, null, 2));
+    console.log('');
+    renderState(p, doc);
+    console.log('');
+    const rows = Object.entries(doc).filter(([, v]) => typeof v !== 'object').slice(0, 24).map(([k, v]) => [k, String(v).slice(0, 40)]);
+    if (rows.length) table(['FIELD', 'NILAI'], rows, ['l', 'l']);
+  },
+
+  async discover() {
+    const st = loadState();
+    const uid = ENV.UID || st.uid;
+    console.log('');
+    info(`uid ${uid || '(belum login)'}`);
+    const candidates = [`users/${uid}`, `user/${uid}`, `profiles/${uid}`, `accounts/${uid}`, `mining/${uid}`, `points/${uid}`, `balances/${uid}`];
+    for (const c of candidates) {
+      const r = await getDoc(c);
+      const status = r.doc ? green('ADA') : r.denied ? yellow('ditolak rules') : r.missing ? dim('kosong') : red(r.error || '?');
+      console.log(`  ${status.padEnd(18)} ${c}`);
+      if (r.doc) {
+        const keys = Object.keys(r.doc).slice(0, 14).join(', ');
+        console.log(dim(`      field: ${keys}`));
+      }
+    }
+  },
+
+  async state() {
+    const { path: p, doc } = await userDocPath();
+    if (!p) return warn('dokumen user tidak ditemukan');
+    if (JSON_OUT) return console.log(JSON.stringify(doc, null, 2));
+    console.log('');
+    renderState(p, doc);
+  },
+
+  async mine() {
+    const action = posArgs()[1] || 'status';
+    const { path: p, doc } = await userDocPath();
+    if (!p) return warn('dokumen user tidak ditemukan');
+    const endKey = pickField(doc, F.endAt);
+    const startKey = pickField(doc, F.startAt);
+    if (!endKey || !startKey) return warn('field sesi mining tidak dikenali — kirim: node binox.js me --json');
+
+    if (action === 'start') {
+      if (!process.argv.includes('--confirm')) {
+        console.log('');
+        warn('akan menulis startAt + endAt (24 jam) ke Firestore');
+        console.log(dim('  tambahkan --confirm untuk benar-benar mengirim'));
+        return;
+      }
+      const now = new Date();
+      const end = new Date(now.getTime() + 24 * 3600_000);
+      const r = await patchDoc(p, { [startKey]: now, [endKey]: end });
+      if (r.denied) return fail('ditolak Firestore rules — sesi mining hanya boleh dimulai dari aplikasi');
+      if (r.error) return fail(`gagal: ${r.error}`);
+      return ok(`sesi dimulai · berakhir ${end.toISOString().slice(0, 16).replace('T', ' ')}`);
+    }
+    if (action === 'stop') {
+      if (!process.argv.includes('--confirm')) return warn('akan menghentikan sesi · tambahkan --confirm');
+      const r = await patchDoc(p, { [endKey]: new Date() });
+      if (r.denied) return fail('ditolak Firestore rules');
+      if (r.error) return fail(`gagal: ${r.error}`);
+      return ok('sesi dihentikan');
+    }
+    console.log('');
+    renderState(p, doc);
+  },
+
+  async checkin() {
+    const { path: p, doc } = await userDocPath();
+    if (!p) return warn('dokumen user tidak ditemukan');
+    const checkinKey = pickField(doc, F.lastCheckIn);
+    const streakKey = pickField(doc, F.streak);
+    if (!checkinKey) return warn('field check-in tidak dikenali — kirim: node binox.js me --json');
+
+    const last = doc[checkinKey] ? new Date(doc[checkinKey]) : null;
+    const today = new Date().toISOString().slice(0, 10);
+    if (last && !Number.isNaN(last.getTime()) && last.toISOString().slice(0, 10) === today && !process.argv.includes('--force')) {
+      return ok(`check-in hari ini sudah · streak ${doc[streakKey] ?? '-'}`);
+    }
+
+    const patch = { [checkinKey]: new Date() };
+    if (streakKey) patch[streakKey] = Number(doc[streakKey] || 0) + 1;
+
+    if (!process.argv.includes('--confirm')) {
+      console.log('');
+      warn('akan menulis: ' + Object.keys(patch).join(', '));
+      console.log(dim('  tambahkan --confirm untuk mengirim'));
+      return;
+    }
+    const r = await patchDoc(p, patch);
+    if (r.denied) return fail('ditolak Firestore rules — check-in mungkin dihitung server (Cloud Function)');
+    if (r.error) return fail(`gagal: ${r.error}`);
+    ok(`check-in terkirim · streak ${patch[streakKey] ?? '-'}`);
+  },
+
+  async tasks() {
+    const token = await ensureToken();
+    const r = await http(`${FS_ROOT}/tasks?pageSize=30`, { headers: { authorization: `Bearer ${token}` } });
+    if (r.status === 403) return fail('koleksi tasks ditolak rules');
+    if (r.status !== 200) return fail(`gagal: ${r.json?.error?.message || r.status}`);
+    const docs = (r.json?.documents || []).map((d) => ({ id: d.name.split('/').pop(), ...fsToObj(d) }));
+    if (!docs.length) return info('tidak ada task');
+    if (JSON_OUT) return console.log(JSON.stringify(docs, null, 2));
+    table(['ID', 'JUDUL', 'REWARD', 'STATUS'], docs.slice(0, 20).map((t) => [
+      String(t.id).slice(0, 10),
+      String(t.title || t.name || '-').slice(0, 28),
+      String(t.reward ?? t.points ?? '-'),
+      String(t.status || (t.active === false ? 'nonaktif' : 'aktif')).slice(0, 10),
+    ]), ['l', 'l', 'r', 'l']);
+  },
+
+  async game() {
+    console.log('');
+    warn('mini-game belum bisa dijalankan dari script');
+    console.log(dim('  Di bundle ada elemen dadu + "3 lives", tapi aturan mainnya'));
+    console.log(dim('  kemungkinan dihitung server (Cloud Function), bukan ditulis klien.'));
+    console.log(dim('  Kirim: node binox.js game --probe'));
+    if (process.argv.includes('--probe')) {
+      const token = await ensureToken();
+      for (const c of ['game', 'games', 'minigame', 'dice', 'spins']) {
+        const r = await http(`${FS_ROOT}/${c}?pageSize=5`, { headers: { authorization: `Bearer ${token}` } });
+        const status = r.status === 200 ? green('ADA') : r.status === 403 ? yellow('ditolak') : dim(String(r.status));
+        console.log(`  ${status.padEnd(16)} ${c}`);
+      }
+    }
+  },
+
+  async auto() {
+    const everyMin = ENV.POLL_MIN > 0 ? ENV.POLL_MIN : 360 + Math.floor(Math.random() * 60); // 6–7 jam
+    console.log(dim(`mode auto · klaim tiap ${Math.round(everyMin / 60 * 10) / 10} jam · check-in harian`));
+    let round = 0;
+    for (;;) {
+      round += 1;
+      try {
+        const { path: p, doc } = await userDocPath();
+        if (!p) { warn('dokumen user tidak ditemukan'); break; }
+        renderState(p, doc);
+
+        // check-in harian
+        const checkinKey = pickField(doc, F.lastCheckIn);
+        if (checkinKey) {
+          const last = doc[checkinKey] ? new Date(doc[checkinKey]) : null;
+          const today = new Date().toISOString().slice(0, 10);
+          const done = last && !Number.isNaN(last.getTime()) && last.toISOString().slice(0, 10) === today;
+          if (!done) {
+            const streakKey = pickField(doc, F.streak);
+            const patch = { [checkinKey]: new Date() };
+            if (streakKey) patch[streakKey] = Number(doc[streakKey] || 0) + 1;
+            const r = await patchDoc(p, patch);
+            if (r.denied) warn('check-in ditolak rules (server-side)');
+            else if (r.error) warn(`check-in gagal: ${r.error}`);
+            else ok('check-in harian terkirim');
+          } else if (!QUIET) info('check-in hari ini sudah');
+        }
+
+        // restart sesi mining kalau sudah berakhir
+        const endKey = pickField(doc, F.endAt);
+        const startKey = pickField(doc, F.startAt);
+        if (endKey && startKey) {
+          const end = new Date(doc[endKey]);
+          if (!(end.getTime() > Date.now())) {
+            const now = new Date();
+            const r = await patchDoc(p, { [startKey]: now, [endKey]: new Date(now.getTime() + 24 * 3600_000) });
+            if (r.denied) warn('mulai sesi ditolak rules (server-side)');
+            else if (r.error) warn(`mulai sesi gagal: ${r.error}`);
+            else ok('sesi mining baru dimulai');
+          } else if (!QUIET) info(`sesi masih aktif sampai ${end.toISOString().slice(11, 16)}`);
+        }
+      } catch (e) {
+        warn(`putaran ${round}: ${e.message}`);
+        if (/401|login/i.test(e.message)) break;
+      }
+      if (ENV.MAX_ROUNDS && round >= ENV.MAX_ROUNDS) break;
+      const wait = everyMin * 60_000;
+      if (!QUIET) console.log(dim(`menunggu ${Math.round(wait / 60000)} menit…`));
+      await sleep(wait);
+    }
+  },
+
+  async debug() {
+    const st = loadState();
+    console.log(`${dim('project  ')} ${ENV.PROJECT}`);
+    console.log(`${dim('api key  ')} ${ENV.API_KEY.slice(0, 12)}…`);
+    console.log(`${dim('email    ')} ${st.email || ENV.EMAIL || dim('belum')}`);
+    console.log(`${dim('uid      ')} ${st.uid || ENV.UID || red('belum login')}`);
+    console.log(`${dim('token    ')} ${st.idToken ? dim('ada · ' + Math.max(0, Math.round((st.expiresAt - Date.now()) / 60000)) + ' menit') : red('kosong')}`);
+    try {
+      const r = await http(`https://identitytoolkit.googleapis.com/v1/projects?key=${ENV.API_KEY}`);
+      ok(`endpoint Firebase terjangkau (http ${r.status})`);
+    } catch (e) {
+      fail(`tidak bisa menjangkau Firebase: ${e.message}`);
+    }
+    if (st.idToken) {
+      try {
+        const { path: p } = await userDocPath();
+        if (p) ok(`dokumen user terbaca: ${p}`);
+        else warn('dokumen user tidak ketemu — jalankan discover');
+      } catch (e) { warn(e.message); }
+    }
+  },
+};
+
+function printEnv() {
+  const st = loadState();
+  console.log(bold('siap tempel ke .env'));
+  console.log(dim('─'.repeat(46)));
+  if (st.email) console.log(`EMAIL=${st.email}`);
+  if (st.uid) console.log(`UID=${st.uid}`);
+  console.log('PASSWORD=          # simpan sendiri, atau isi supaya auto-login');
+  console.log(dim('─'.repeat(46)));
+}
+
+function posArgs() { return process.argv.slice(2).filter((a) => !a.startsWith('-')); }
+
+// ───────────────────────────────────── main ─────────────────────────────────────
+async function main() {
+  const argv = posArgs();
+  const cmd = argv[0] || 'state';
+  banner();
+  const fn = cmds[cmd];
+  if (!fn) {
+    console.log(`${bold('binox.js')} ${dim('v' + VERSION)}`);
+    console.log('');
+    table(['PERINTAH', 'KETERANGAN'], [
+      ['login', 'email + password Firebase'],
+      ['me', 'dokumen user (poin, mining, check-in)'],
+      ['discover', 'cari path dokumen & koleksi yang bisa dibaca'],
+      ['state', 'ringkas: poin · sesi mining · check-in'],
+      ['mine start|stop --confirm', 'atur sesi mining'],
+      ['checkin [--confirm]', 'check-in harian + streak'],
+      ['tasks', 'daftar task dari Firestore'],
+      ['game [--probe]', 'status mini-game'],
+      ['auto', 'loop: check-in + restart sesi + klaim tiap 6–7 jam'],
+      ['debug', 'tes Firebase, token, dan akses dokumen'],
+    ], ['l', 'l']);
+    console.log(`\n${dim('contoh:')} node binox.js login`);
+    process.exitCode = 1;
+    return;
+  }
+  await fn();
+}
+
+main().catch((e) => {
+  fail(e.message);
+  if (/EMAIL_NOT_FOUND|INVALID_LOGIN_CREDENTIALS|INVALID_PASSWORD/i.test(e.message)) {
+    console.log(dim('  email atau password salah — periksa .env'));
+  }
+  if (/belum login|refresh/i.test(e.message)) console.log(dim('  jalankan: node binox.js login'));
+  if (process.env.DEBUG) console.error(e);
+  process.exit(1);
+});

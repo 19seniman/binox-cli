@@ -1,0 +1,8 @@
+{
+  "name": "binox-cli",
+  "version": "1.0.0",
+  "type": "module",
+  "bin": { "binox": "./binox.js" },
+  "dependencies": { "dotenv": "^16.4.5" },
+  "license": "MIT"
+}
