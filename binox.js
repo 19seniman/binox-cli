@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.0';
+const VERSION = '1.5.1';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -383,7 +383,17 @@ const cmds = {
     if (!p) return warn('dokumen user tidak ditemukan');
     const endKey = pickField(doc, F.endAt);
     const startKey = pickField(doc, F.startAt);
-    if (!endKey || !startKey) return warn('field sesi mining tidak dikenali — kirim: node binox.js me --json');
+    if (!endKey || !startKey) {
+      console.log('');
+      warn('sesi mining dikelola server — tidak ada field sesi di dokumenmu');
+      console.log(dim('  Perintah ini tetap ada, tapi tidak bisa mengeksekusi.'));
+      console.log(dim('  Bukti: menekan START MINING di app tidak mengubah satu field pun (snapshot --diff).'));
+      console.log('');
+      console.log(dim('  Yang bisa dilakukan:'));
+      console.log(dim('    node binox.js watch   → hitung mundur + pengingat saat sesi penuh'));
+      console.log(dim('    node binox.js claim   → cek apakah sudah waktunya klaim'));
+      return;
+    }
 
     if (action === 'start') {
       if (process.argv.includes('--confirm')) {
