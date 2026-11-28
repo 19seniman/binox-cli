@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '3.4.0';
+const VERSION = '3.5.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -877,7 +877,7 @@ async function main() {
       ['tasks [--links]', 'daftar task + link (baca saja)'],
       ['fn <nama> [--data]', 'panggil callable Cloud Function'],
       ['game [--probe]', 'status mini-game'],
-      ['auto', 'klaim + start otomatis, jadwal dari server'],
+      ['auto', 'klaim + start otomatis + pengingat task/check-in'],
       ['debug', 'tes Firebase, token, dan akses dokumen'],
     ], ['l', 'l']);
     console.log(`\n${dim('contoh:')} node binox.js login`);
