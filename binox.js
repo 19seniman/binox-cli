@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -303,9 +303,30 @@ const cmds = {
       const status = r.doc ? green('ADA') : r.denied ? yellow('ditolak rules') : r.missing ? dim('kosong') : red(r.error || '?');
       console.log(`  ${status.padEnd(18)} ${c}`);
       if (r.doc) {
-        const keys = Object.keys(r.doc).slice(0, 14).join(', ');
-        console.log(dim(`      field: ${keys}`));
+        const keys = Object.keys(r.doc);
+        console.log(dim(`      ${keys.length} field: ${keys.join(', ')}`));
+        // tampilkan juga tipe nilai untuk field yang mirip waktu/angka
+        for (const k of keys) {
+          const v = r.doc[k];
+          if (v && typeof v === 'object' && !Array.isArray(v)) {
+            console.log(dim(`      ↳ ${k} (map): ${Object.keys(v).join(', ')}`));
+          }
+        }
       }
+    }
+
+    // subkoleksi: users/{uid}/<sub>
+    const subs = ['mining', 'sessions', 'claims', 'rewards', 'streak', 'game', 'games', 'tasks', 'transactions', 'referrals'];
+    console.log('');
+    info('subkoleksi users/{uid}/…');
+    for (const sub of subs) {
+      const r = await getDoc(`users/${uid}/${sub}`).catch(() => null);
+      const listed = await http(`${FS_ROOT}/users/${uid}/${sub}?pageSize=5`, {
+        headers: { authorization: `Bearer ${await ensureToken()}` },
+      });
+      const n = listed.json?.documents?.length;
+      const status = listed.status === 200 ? green(`ADA (${n ?? 0} dok)`) : listed.status === 403 ? dim('ditolak') : dim(String(listed.status));
+      console.log(`  ${status.padEnd(18)} users/${uid}/${sub}`);
     }
   },
 
