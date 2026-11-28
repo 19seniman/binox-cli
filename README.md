@@ -68,6 +68,30 @@ Semua penulisan memakai `updateMask` dan **hanya field yang sudah ada** di dokum
 (nama field dideteksi otomatis: `points|pts|balance`, `miningEndsAt|endAt|...`,
 `lastCheckIn|checkInAt`, `streak|streakCount`).
 
+## Multi akun
+
+```bash
+node binox.js login --account utama      # akun 1
+node binox.js login --account kedua      # akun 2
+node binox.js account list               # lihat semua
+node binox.js account use kedua          # jadikan aktif
+node binox.js auto --all                 # jalankan semua akun berurutan
+```
+
+Kredensial tersimpan di `accounts.json` (mode 600) — masuk `.gitignore`, tidak pernah ikut push.
+`.binox.json` lama otomatis dimigrasi jadi akun `main`.
+
+## Anti-bot
+
+| Pengaman | Nilai |
+|---|---|
+| Jeda acak sebelum tiap request | `HUMAN_MIN_MS`–`HUMAN_MAX_MS` (default 900–2600 ms) |
+| Jitter jadwal klaim | +45 s s/d 180 s, tidak pernah tepat 6 jam |
+| Jarak antar akun di `auto --all` | 2× jeda normal (tidak beruntun) |
+| Backoff saat gagal | 5–15 menit, bukan retry instan |
+| User-Agent | `okhttp/4.12.0` (sama seperti klien Android) |
+| Matikan pengaman | `NO_PACING=1` |
+
 ## Start & claim lewat Cloud Function
 
 Dua fungsi aplikasi sudah diverifikasi ada (preflight `OPTIONS` → 204):

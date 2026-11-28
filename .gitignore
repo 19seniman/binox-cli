@@ -4,3 +4,4 @@ node_modules/
 *.log
 app.apk
 x/
+accounts.json
