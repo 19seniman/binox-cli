@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '2.0.2';
+const VERSION = '2.0.3';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -483,13 +483,10 @@ const cmds = {
     console.log(`  ${dim('rate     ')} 1 poin / ${ENV.CLAIM_SPP / 60} menit ${dim('· sesi ' + capH.toFixed(0) + ' jam · maks ' + ENV.CLAIM_MAX_POINTS + ' pts')}`);
     console.log(`  ${dim('perolehan')} ${bold('+' + num(gain))} PTS ${dim('(' + Math.round(elapsedSec / 60) + ' menit' + (raw > gain ? ', kena cap' : '') + ')')}`);
 
-    if (gain <= 0) return warn('belum ada yang bisa diklaim');
-
-    if (elapsedH < capH && !process.argv.includes('--force')) {
+    if (elapsedH < capH) {
       console.log('');
-      warn(`sesi belum penuh · ${gain}/${ENV.CLAIM_MAX_POINTS} PTS`);
-      console.log(dim(`  penuh dalam ${(capH - elapsedH).toFixed(1)} jam — klaim lebih awal = poin hangus`));
-      return;
+      info(`perkiraan lokal ${gain}/${ENV.CLAIM_MAX_POINTS} PTS · ${(capH - elapsedH).toFixed(1)} jam lagi`);
+      console.log(dim('  hanya perkiraan dari lastClaimTime — server yang menentukan'));
     }
 
     if (!process.argv.includes('--confirm')) {
@@ -701,7 +698,13 @@ const cmds = {
               else if (rs.status === 409) info('sesi sudah aktif');
               else warn(`start gagal (${rs.status}) · ${JSON.stringify(rs.json?.error || rs.text).slice(0, 100)}`);
             } else {
-              warn(`klaim gagal (${rc.status}) · ${JSON.stringify(rc.json?.error || rc.text).slice(0, 120)}`);
+              const m = String(rc.json?.error?.message || rc.text || '');
+              if (/not (finished|complete)|nothing to claim|no active session/i.test(m)) {
+                info(`server: ${m.slice(0, 80)} — cek lagi 30 menit`);
+                await sleep(30 * 60_000);
+                continue;
+              }
+              warn(`klaim gagal (${rc.status}) · ${m.slice(0, 120)}`);
             }
           } else if (!QUIET) {
             info(`belum penuh · sisa ${(capH - elapsed).toFixed(1)} jam (${Math.min(Math.floor((elapsed * 3600) / ENV.CLAIM_SPP), ENV.CLAIM_MAX_POINTS)}/${ENV.CLAIM_MAX_POINTS} PTS)`);
