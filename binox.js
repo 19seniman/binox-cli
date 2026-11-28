@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '3.1.0';
+const VERSION = '3.1.1';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -729,8 +729,10 @@ const cmds = {
         }
 
         if (ENV.MAX_ROUNDS && round >= ENV.MAX_ROUNDS) break;
-        const w = Math.min(waitSec, 6 * 3600 + 120);
-        console.log(dim(`tidur ${Math.floor(w / 3600)}j ${Math.round((w % 3600) / 60)}m…`));
+        // anti-bot: jitter 45–180 detik supaya klaim tidak selalu di detik yang sama
+        const jit = claimJitterSec();
+        const w = Math.min(waitSec, 6 * 3600 + 120) + jit;
+        console.log(dim(`tidur ${Math.floor(w / 3600)}j ${Math.round((w % 3600) / 60)}m (jitter ${jit}s)…`));
         await sleep(w * 1000);
       } catch (e) {
         warn(`putaran ${round}: ${e.message}`);
