@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '3.3.0';
+const VERSION = '3.4.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -709,18 +709,33 @@ const cmds = {
 
   async tasks() {
     const token = await ensureToken();
-    const r = await http(`${FS_ROOT}/tasks?pageSize=30`, { headers: { authorization: `Bearer ${token}` } });
+    const r = await http(`${FS_ROOT}/tasks?pageSize=50`, { headers: { authorization: `Bearer ${token}` } });
     if (r.status === 403) return fail('koleksi tasks ditolak rules');
     if (r.status !== 200) return fail(`gagal: ${r.json?.error?.message || r.status}`);
+
     const docs = (r.json?.documents || []).map((d) => ({ id: d.name.split('/').pop(), ...fsToObj(d) }));
+    const active = docs.filter((t) => t.enabled !== false);
     if (!docs.length) return info('tidak ada task');
     if (JSON_OUT) return console.log(JSON.stringify(docs, null, 2));
-    table(['ID', 'JUDUL', 'REWARD', 'STATUS'], docs.slice(0, 20).map((t) => [
-      String(t.id).slice(0, 10),
-      String(t.title || t.name || '-').slice(0, 28),
-      String(t.reward ?? t.points ?? '-'),
-      String(t.status || (t.active === false ? 'nonaktif' : 'aktif')).slice(0, 10),
+
+    console.log('');
+    console.log(`  ${dim('total    ')} ${docs.length} task ${dim('· ' + active.length + ' aktif')}`);
+    console.log('');
+    table(['JUDUL', 'TIPE', 'POIN', 'LINK'], active.slice(0, 20).map((t) => [
+      String(t.title || '-').slice(0, 30),
+      String(t.type || '-').slice(0, 10),
+      String(t.points ?? '-'),
+      String(t.link || '-').replace(/^https?:\/\//, '').slice(0, 34),
     ]), ['l', 'l', 'r', 'l']);
+
+    if (process.argv.includes('--links')) {
+      console.log('');
+      for (const t of active) if (t.link) console.log(`${t.title}\n  ${t.link}`);
+    }
+
+    console.log('');
+    console.log(dim('  Mengerjakan task tetap di aplikasi: server memverifikasi kunjungan/follow,'));
+    console.log(dim('  bukan menerima klaim dari klien. Script hanya menampilkan daftarnya.'));
   },
 
   async game() {
@@ -859,7 +874,7 @@ async function main() {
       ['snapshot [--diff]', 'rekam dokumen, lalu bandingkan untuk melihat field baru'],
       ['scan', 'pindai koleksi Firestore yang bisa dibaca'],
       ['checkin [--mark]', 'info & pengingat check-in harian (+10 PTS, via app)'],
-      ['tasks', 'daftar task dari Firestore'],
+      ['tasks [--links]', 'daftar task + link (baca saja)'],
       ['fn <nama> [--data]', 'panggil callable Cloud Function'],
       ['game [--probe]', 'status mini-game'],
       ['auto', 'klaim + start otomatis, jadwal dari server'],
