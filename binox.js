@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '3.1.1';
+const VERSION = '3.2.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -649,6 +649,38 @@ const cmds = {
     if (!added.length && !removed.length && !changed.length) info('tidak ada perubahan');
   },
 
+  async checkin() {
+    const { path: p, doc } = await userDocPath();
+    if (!p) return warn('dokumen user tidak ditemukan');
+    const balKey = pickField(doc, F.points);
+    const balance = Number(doc[balKey] || 0);
+
+    const snapPath = path.join(BASE_DIR, '.binox-checkin.json');
+    let prev = null;
+    try { prev = JSON.parse(fs.readFileSync(snapPath, 'utf8')); } catch { /* belum ada */ }
+    const today = new Date().toISOString().slice(0, 10);
+
+    console.log('');
+    console.log(`  ${dim('saldo    ')} ${bold(num(balance))} PTS`);
+    if (prev && prev.date === today) {
+      const delta = balance - Number(prev.balance || 0);
+      console.log(`  ${dim('hari ini ')} saldo ${delta >= 0 ? '+' : ''}${num(delta)} PTS sejak catatan pagi`);
+    }
+    console.log('');
+    warn('check-in harian (+10 PTS) hanya bisa dari aplikasi');
+    console.log(dim('  Bukti: setelah check-in manual, dokumenmu tidak berubah kecuali'));
+    console.log(dim('  balance & totalEarned (+10) — tidak ada field penanda, tidak ada fungsi server.'));
+    console.log(dim('  Artinya server yang mencatat; klien tidak punya pintunya.'));
+    console.log('');
+    console.log(dim('  Yang bisa script lakukan: mengingatkan tiap hari.'));
+    console.log(dim('    node binox.js checkin --mark   → catat saldo hari ini sebagai pembanding'));
+
+    if (process.argv.includes('--mark')) {
+      fs.writeFileSync(snapPath, JSON.stringify({ date: today, balance, at: new Date().toISOString() }, null, 2), { mode: 0o600 });
+      ok(`catatan ${today}: ${num(balance)} PTS`);
+    }
+  },
+
   async tasks() {
     const token = await ensureToken();
     const r = await http(`${FS_ROOT}/tasks?pageSize=30`, { headers: { authorization: `Bearer ${token}` } });
@@ -799,6 +831,7 @@ async function main() {
       ['writecheck', 'uji apakah rules mengizinkan tulis (nilai sama)'],
       ['checkin [--confirm]', 'check-in harian + streak'],
       ['snapshot [--diff]', 'rekam dokumen, lalu bandingkan untuk melihat field baru'],
+      ['checkin [--mark]', 'info & pengingat check-in harian (+10 PTS, via app)'],
       ['tasks', 'daftar task dari Firestore'],
       ['fn <nama> [--data]', 'panggil callable Cloud Function'],
       ['game [--probe]', 'status mini-game'],
