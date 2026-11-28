@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.0.1';
+const VERSION = '1.1.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -204,6 +204,8 @@ const F = {
   startAt: ['miningStartedAt', 'startAt', 'miningStart', 'miningStartedTime'],
   endAt: ['miningEndsAt', 'endAt', 'miningEnd', 'sessionEnd', 'miningEndsTime'],
   lastCheckIn: ['lastCheckIn', 'lastCheckin', 'checkInAt', 'lastDailyCheckIn'],
+  lastClaimTime: ['lastClaimTime', 'lastClaimAt', 'lastClaim'],
+  totalEarned: ['totalEarned', 'totalPoints', 'lifetimePoints'],
   streak: ['streak', 'streakCount', 'checkInStreak', 'dailyStreak'],
   uid: ['uid', 'userId'],
 };
@@ -242,6 +244,17 @@ function renderState(pathStr, doc) {
   } else {
     console.log(`  ${dim('mining   ')} ${dim('field sesi tidak ditemukan')}`);
   }
+  const claimKey = pickField(doc, F.lastClaimTime);
+  const earnedKey = pickField(doc, F.totalEarned);
+  if (claimKey) {
+    const last = doc[claimKey] ? new Date(doc[claimKey]) : null;
+    const ok2 = last && !Number.isNaN(last.getTime());
+    const elapsed = ok2 ? (Date.now() - last.getTime()) / 3.6e6 : null;
+    const due = elapsed !== null && elapsed >= 6;
+    console.log(`  ${dim('klaim    ')} ${ok2 ? last.toISOString().slice(0, 16).replace('T', ' ') : '-'} ${elapsed !== null ? dim(`(${elapsed.toFixed(1)} jam lalu)`) : ''} ${due ? green('· bisa diklaim') : dim('· belum 6 jam')}`);
+  }
+  if (earnedKey) console.log(`  ${dim('total    ')} ${bold(num(doc[earnedKey]))} PTS ${dim('(seumur akun)')}`);
+
   if (streakKey || checkinKey) {
     const last = checkinKey ? new Date(doc[checkinKey]) : null;
     const today = new Date().toISOString().slice(0, 10);
@@ -399,6 +412,60 @@ const cmds = {
     ok(`check-in terkirim · streak ${patch[streakKey] ?? '-'}`);
   },
 
+  async claim() {
+    const { path: p, doc } = await userDocPath();
+    if (!p) return warn('dokumen user tidak ditemukan');
+    const claimKey = pickField(doc, F.lastClaimTime);
+    if (!claimKey) return warn('field klaim tidak dikenali — kirim: node binox.js me --json');
+
+    const last = doc[claimKey] ? new Date(doc[claimKey]) : null;
+    const elapsed = last && !Number.isNaN(last.getTime()) ? (Date.now() - last.getTime()) / 3.6e6 : Infinity;
+    const interval = ENV.POLL_MIN > 0 ? ENV.POLL_MIN / 60 : 6;
+
+    console.log('');
+    console.log(`  ${dim('saldo    ')} ${bold(num(doc[pickField(doc, F.points)] ?? 0))} PTS`);
+    console.log(`  ${dim('klaim    ')} ${last ? last.toISOString().slice(0, 16).replace('T', ' ') : '-'} ${dim('(' + (Number.isFinite(elapsed) ? elapsed.toFixed(1) : '∞') + ' jam lalu)')}`);
+    console.log(`  ${dim('interval ')} ${interval} jam`);
+
+    if (elapsed < interval && !process.argv.includes('--force')) {
+      const left = interval - elapsed;
+      return warn(`belum waktunya · sisa ${left.toFixed(1)} jam`);
+    }
+    if (!process.argv.includes('--confirm')) {
+      console.log('');
+      warn(`akan menulis ${claimKey} = sekarang`);
+      console.log(dim('  script TIDAK menyentuh balance/totalEarned — itu wewenang server'));
+      console.log(dim('  tambahkan --confirm untuk mengirim'));
+      return;
+    }
+    const r = await patchDoc(p, { [claimKey]: new Date() });
+    if (r.denied) return fail('ditolak Firestore rules — klaim dihitung server, bukan klien');
+    if (r.error) return fail(`gagal: ${r.error}`);
+    ok('klaim terkirim · ' + claimKey + ' diperbarui');
+    console.log(dim('  cek saldo: node binox.js me'));
+  },
+
+  async writecheck() {
+    const { path: p, doc } = await userDocPath();
+    if (!p) return warn('dokumen user tidak ditemukan');
+    const claimKey = pickField(doc, F.lastClaimTime);
+    if (!claimKey) return warn('butuh field klaim untuk uji tulis');
+    const current = doc[claimKey];
+    console.log('');
+    info(`uji tulis ke ${p} (nilai sama, tidak mengubah data)`);
+    console.log(dim(`  ${claimKey} = ${current}`));
+    const r = await patchDoc(p, { [claimKey]: current });
+    if (r.denied) {
+      fail('rules MENOLAK tulis dari klien');
+      console.log(dim('  artinya klaim/check-in hanya bisa lewat aplikasi (server-side)'));
+    } else if (r.error) {
+      fail(`gagal: ${r.error}`);
+    } else {
+      ok('rules MENGIZINKAN tulis ke dokumen ini');
+      console.log(dim('  hati-hati: jangan pernah menulis balance/totalEarned — itu memalsukan poin'));
+    }
+  },
+
   async tasks() {
     const token = await ensureToken();
     const r = await http(`${FS_ROOT}/tasks?pageSize=30`, { headers: { authorization: `Bearer ${token}` } });
@@ -457,6 +524,20 @@ const cmds = {
             else if (r.error) warn(`check-in gagal: ${r.error}`);
             else ok('check-in harian terkirim');
           } else if (!QUIET) info('check-in hari ini sudah');
+        }
+
+        // klaim berbasis lastClaimTime
+        const claimKey = pickField(doc, F.lastClaimTime);
+        if (claimKey) {
+          const last = doc[claimKey] ? new Date(doc[claimKey]) : null;
+          const elapsed = last && !Number.isNaN(last.getTime()) ? (Date.now() - last.getTime()) / 3.6e6 : Infinity;
+          const interval = ENV.POLL_MIN > 0 ? ENV.POLL_MIN / 60 : 6 + Math.random();
+          if (elapsed >= interval) {
+            const r = await patchDoc(p, { [claimKey]: new Date() });
+            if (r.denied) warn('klaim ditolak rules (server-side) — hentikan auto, pakai aplikasi');
+            else if (r.error) warn(`klaim gagal: ${r.error}`);
+            else ok(`klaim terkirim (${elapsed.toFixed(1)} jam sejak terakhir)`);
+          } else if (!QUIET) info(`belum klaim · sisa ${(interval - elapsed).toFixed(1)} jam`);
         }
 
         // restart sesi mining kalau sudah berakhir
@@ -533,6 +614,8 @@ async function main() {
       ['discover', 'cari path dokumen & koleksi yang bisa dibaca'],
       ['state', 'ringkas: poin · sesi mining · check-in'],
       ['mine start|stop --confirm', 'atur sesi mining'],
+      ['claim [--confirm]', 'klaim berbasis lastClaimTime (6–7 jam)'],
+      ['writecheck', 'uji apakah rules mengizinkan tulis (nilai sama)'],
       ['checkin [--confirm]', 'check-in harian + streak'],
       ['tasks', 'daftar task dari Firestore'],
       ['game [--probe]', 'status mini-game'],
